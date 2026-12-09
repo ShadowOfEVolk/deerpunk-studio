@@ -5,7 +5,7 @@
 //! socket behind a mutex; each `call` lazily (re)connects with a short
 //! backoff after a failure. All RPC shapes mirror `deerpunk-studio/src/protocol.rs`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,7 +14,13 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Read timeout for the read-only collection RPCs: the engine answers fast.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read timeout for control methods (`cmd.execute`, `frame.step`, ...): the
+/// engine runs them on its main thread between frames, and `frame.step` may
+/// absorb a scene load (~45 s in debug builds) plus up to 600 frames, so the
+/// wait must be measured in minutes.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(300);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 pub const PROTO_VERSION: i64 = 1;
 
@@ -38,6 +44,12 @@ pub struct Inspector {
     state: Mutex<State>,
     next_id: AtomicU64,
     last_failure: Mutex<Option<std::time::Instant>>,
+    /// MCP-side pause marker: true while the last control call through this
+    /// server (`frame_step`/`screenshot`/`screenshot_at`) left the engine loop
+    /// paused and no `frame_resume` followed. The engine has no "is the loop
+    /// paused?" query, so tools that must resume only when they paused track
+    /// it here.
+    tool_loop_paused: AtomicBool,
 }
 
 impl Inspector {
@@ -47,7 +59,19 @@ impl Inspector {
             state: Mutex::new(State::Down),
             next_id: AtomicU64::new(1),
             last_failure: Mutex::new(None),
+            tool_loop_paused: AtomicBool::new(false),
         }
+    }
+
+    /// See [`Self::tool_loop_paused`].
+    pub fn tool_loop_paused(&self) -> bool {
+        self.tool_loop_paused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// See [`Self::tool_loop_paused`].
+    pub fn set_tool_loop_paused(&self, paused: bool) {
+        self.tool_loop_paused
+            .store(paused, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn addr(&self) -> &str {
@@ -67,11 +91,24 @@ impl Inspector {
         }
     }
 
-    /// Send a JSON-RPC request and wait for the matching reply's `result`.
-    /// On transport failure the socket is dropped and one reconnect attempt
-    /// is made before surfacing the canonical "engine not running" error.
+    /// Send a JSON-RPC request and wait for the matching reply's `result`
+    /// (read-only calls: [`READ_TIMEOUT`]). On transport failure the socket is
+    /// dropped and one reconnect attempt is made before surfacing the
+    /// canonical "engine not running" error.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        match self.attempt(method, params.clone()) {
+        self.call_with_timeout(method, params, READ_TIMEOUT)
+    }
+
+    /// [`Inspector::call`] with an explicit reply wait. Control tools pass
+    /// [`CONTROL_TIMEOUT`] because the engine executes those on its main
+    /// thread and a step can take minutes (scene load + up to 600 frames).
+    pub fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        read_timeout: Duration,
+    ) -> Result<Value, String> {
+        match self.attempt(method, params.clone(), read_timeout) {
             Ok(v) => Ok(v),
             Err(e) => {
                 self.drop_socket();
@@ -82,13 +119,18 @@ impl Inspector {
                         std::thread::sleep(RECONNECT_BACKOFF - since);
                     }
                 }
-                self.attempt(method, params)
+                self.attempt(method, params, read_timeout)
                     .map_err(|_| format!("engine not running ({e})"))
             }
         }
     }
 
-    fn attempt(&self, method: &str, params: Value) -> Result<Value, String> {
+    fn attempt(
+        &self,
+        method: &str,
+        params: Value,
+        read_timeout: Duration,
+    ) -> Result<Value, String> {
         let mut guard = self.lock();
         if matches!(&*guard, State::Down) {
             *guard = State::Live {
@@ -113,7 +155,7 @@ impl Inspector {
         };
         ws.send(Message::text(req.to_string()))
             .map_err(|e| format!("send: {e}"))?;
-        let reply = read_reply(ws, id)?;
+        let reply = read_reply(ws, id, read_timeout)?;
         *self.last_failure.lock().unwrap() = None;
         if let Some(err) = reply.get("error") {
             let msg = err
@@ -141,7 +183,7 @@ impl Inspector {
             .to_string(),
         ))
         .map_err(|e| format!("handshake send: {e}"))?;
-        let reply = read_reply(ws, id)?;
+        let reply = read_reply(ws, id, READ_TIMEOUT)?;
         if let Some(err) = reply.get("error") {
             return Err(format!(
                 "handshake rejected: {}",
@@ -179,8 +221,8 @@ impl Inspector {
 }
 
 /// Read messages until the reply for `id` arrives (skips notifications).
-fn read_reply(ws: &mut Ws, id: u64) -> Result<Value, String> {
-    let deadline = std::time::Instant::now() + READ_TIMEOUT;
+fn read_reply(ws: &mut Ws, id: u64, read_timeout: Duration) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + read_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -189,7 +231,7 @@ fn read_reply(ws: &mut Ws, id: u64) -> Result<Value, String> {
         let tungstenite::stream::MaybeTlsStream::Plain(sock) = ws.get_ref() else {
             return Err("tls inspector not supported".into());
         };
-        sock.set_read_timeout(Some(remaining.min(READ_TIMEOUT)))
+        sock.set_read_timeout(Some(remaining.min(read_timeout)))
             .map_err(|e| format!("set timeout: {e}"))?;
         match ws.read() {
             Ok(Message::Text(t)) => {

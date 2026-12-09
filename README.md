@@ -61,11 +61,17 @@ Launching from inside a game folder with no arguments opens that folder automati
 
 ## 🧩 MCP for AI agents
 
-The optional `deerpunk-mcp` crate (`crates/deerpunk-mcp`) ships an MCP server binary that exposes the engine's live inspector collections to AI agents over streamable HTTP:
+The optional `deerpunk-mcp` crate (`crates/deerpunk-mcp`) ships an MCP server binary that exposes the engine's live inspector collections and control methods to AI agents over streamable HTTP:
 
 - Endpoint: `http://<LAN-IP>:9100/mcp`
 - `GET /status` — server/engine status probe
-- Tools: `inspector_status`, `collections_list`, `collection_items`
+- Read-only tools: `inspector_status`, `collections_list`, `collection_items`
+- Control tools (run on the engine's main thread between frames):
+  - `console_cmd` — run one console command line (`output` = log lines appended while it ran; some gamelib prints bypass the log)
+  - `frame_step` / `frame_resume` — advance the paused game loop by N frames and optionally return the last frame as an image; frames render offscreen (never touch the swapchain), so this works with the window hidden or the screen locked; the loop stays paused until `frame_resume`
+  - `screenshot` — one offscreen-rendered frame as a PNG (shorthand for `frame_step {frames: 1, capture: true}`)
+  - `screenshot_at` — capture from an arbitrary camera pose (`pos`, `angles` in the `cam` convention); toggles freecam for the shot and restores the previous freecam/camera/loop state afterwards; `hud: false` (default) returns a scene-only image (UI pass excluded at capture time, no cvars touched)
+  - `log_tail` — newest engine log lines, or only lines added since a previous `mark`
 
 The studio's status bar shows an MCP chip; clicking it opens a modal with the server status, the available tools, the machine's LAN IP, and instructions for connecting agents.
 

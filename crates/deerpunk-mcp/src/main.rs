@@ -281,7 +281,16 @@ mod tests {
 
     #[test]
     fn parses_all_flags() {
-        let a = parse(&["--port", "1234", "--inspector", "10.0.0.5:7000", "--stdio", "--parent-pid", "4242"]).unwrap();
+        let a = parse(&[
+            "--port",
+            "1234",
+            "--inspector",
+            "10.0.0.5:7000",
+            "--stdio",
+            "--parent-pid",
+            "4242",
+        ])
+        .unwrap();
         assert_eq!(a.port, 1234);
         assert_eq!(a.inspector_addr, "10.0.0.5:7000");
         assert!(a.stdio);
