@@ -116,8 +116,8 @@ impl AutoConnectPolicy {
         has_client: bool,
         now: std::time::Instant,
     ) -> bool {
-        let run_entry = *run_state == RunState::Running
-            && self.last_run_state.as_ref() != Some(run_state);
+        let run_entry =
+            *run_state == RunState::Running && self.last_run_state.as_ref() != Some(run_state);
         let project_entry = project_open && !self.last_project_open;
 
         // Fresh run or freshly opened project re-arms suppressed attempts.
@@ -294,7 +294,12 @@ impl PuffinPanel {
         let s = state.read(cx);
         let run_state = s.run_state.clone();
         let project_open = s.project.is_some();
-        if self.policy.evaluate(&run_state, project_open, self.client.is_some(), Instant::now()) {
+        if self.policy.evaluate(
+            &run_state,
+            project_open,
+            self.client.is_some(),
+            Instant::now(),
+        ) {
             let addr = self.addr(cx);
             self.connect(addr, cx);
             return; // connect() already notified
@@ -689,26 +694,22 @@ impl PuffinPanel {
                         cx.listener(|this, ev: &PinchEvent, _, cx| this.on_canvas_pinch(ev, cx)),
                     )
                     .child(
-                        canvas(
-                            |_, _, _| {},
-                            {
-                                let snapshot = snapshot.clone();
-                                let layout = layout.clone();
-                                let opts = opts.clone();
-                                let panel = panel.clone();
-                                move |bounds, _, window, cx| {
-                                    // Remember where the canvas lives for hit-testing next
-                                    // frame; no notify (paint-phase mutation only).
-                                    let _ = panel.update(cx, |this, _| {
-                                        this.flame_bounds = bounds;
-                                    });
-                                    paint_flamegraph(
-                                        &bounds, &snapshot, &layout, &opts, mouse, hovered, window,
-                                        cx,
-                                    );
-                                }
-                            },
-                        )
+                        canvas(|_, _, _| {}, {
+                            let snapshot = snapshot.clone();
+                            let layout = layout.clone();
+                            let opts = opts.clone();
+                            let panel = panel.clone();
+                            move |bounds, _, window, cx| {
+                                // Remember where the canvas lives for hit-testing next
+                                // frame; no notify (paint-phase mutation only).
+                                let _ = panel.update(cx, |this, _| {
+                                    this.flame_bounds = bounds;
+                                });
+                                paint_flamegraph(
+                                    &bounds, &snapshot, &layout, &opts, mouse, hovered, window, cx,
+                                );
+                            }
+                        })
                         .h_full()
                         .w_full(),
                     ),
@@ -1076,8 +1077,12 @@ impl Render for PuffinPanel {
             );
 
         let pause_button = Button::new("puffin-pause")
-            .when(paused, |b| b.child(fa::sized(fa::PLAY, px(12.))).child("Resume"))
-            .when(!paused, |b| b.child(fa::sized(fa::STOP, px(12.))).child("Pause"))
+            .when(paused, |b| {
+                b.child(fa::sized(fa::PLAY, px(12.))).child("Resume")
+            })
+            .when(!paused, |b| {
+                b.child(fa::sized(fa::STOP, px(12.))).child("Pause")
+            })
             .tooltip("Freeze the current frame selection (vendor: space)")
             .on_click({
                 let panel = panel.clone();
@@ -1171,12 +1176,10 @@ impl Render for PuffinPanel {
                         .when_some(warning, |row, warning| {
                             row.child(div().text_color(theme::YELLOW).child(warning))
                         })
-                        .child(
-                            div().text_color(theme::FAINT).child(
-                                "right-click: copy trace · wheel: zoom · \
+                        .child(div().text_color(theme::FAINT).child(
+                            "right-click: copy trace · wheel: zoom · \
                                  drag / shift-wheel: pan · double-click: reset",
-                            ),
-                        ),
+                        )),
                 )
                 .child(self.flame_area(snapshot.clone(), layout.clone(), cx))
                 .into_any_element()
@@ -1273,9 +1276,11 @@ fn flame_context_menu(
     let layout = this.layout.clone();
     let mouse = this.canvas_mouse();
     let hovered = this.hovered();
-    let thread_label = mouse
-        .as_ref()
-        .and_then(|m| layout.as_ref()?.hit_thread_label((m.x.as_f32(), m.y.as_f32())));
+    let thread_label = mouse.as_ref().and_then(|m| {
+        layout
+            .as_ref()?
+            .hit_thread_label((m.x.as_f32(), m.y.as_f32()))
+    });
 
     let mut menu = menu;
     if let (Some(snapshot), Some(layout)) = (&snapshot, &layout) {
@@ -1305,11 +1310,11 @@ fn flame_context_menu(
         }
 
         let text = puffin_flame::frame_trace_text(sel, &opts, collection);
-        menu = menu.item(
-            PopupMenuItem::new("Copy frame (all threads)").on_click(move |_, _, cx| {
+        menu = menu.item(PopupMenuItem::new("Copy frame (all threads)").on_click(
+            move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            }),
-        );
+            },
+        ));
     }
     menu
 }
@@ -1913,7 +1918,12 @@ mod tests {
         // Engine run starts → immediate attempt.
         assert!(p.evaluate(&RunState::Running, false, false, t));
         // Same state again: no second attempt (client self-retries).
-        assert!(!p.evaluate(&RunState::Running, false, false, t + Duration::from_millis(50)));
+        assert!(!p.evaluate(
+            &RunState::Running,
+            false,
+            false,
+            t + Duration::from_millis(50)
+        ));
         // Next run re-arms.
         assert!(!p.evaluate(&RunState::Idle, false, false, t + Duration::from_secs(1)));
         assert!(p.evaluate(&RunState::Running, false, false, t + Duration::from_secs(2)));
@@ -1926,7 +1936,12 @@ mod tests {
         // Project opened (engine started outside the studio) → attempt.
         assert!(p.evaluate(&RunState::Idle, true, false, t));
         // Backoff: first retry waits retry_delay(1)=2s, then retry_delay(2)=4s.
-        assert!(!p.evaluate(&RunState::Idle, true, false, t + Duration::from_millis(1999)));
+        assert!(!p.evaluate(
+            &RunState::Idle,
+            true,
+            false,
+            t + Duration::from_millis(1999)
+        ));
         assert!(p.evaluate(&RunState::Idle, true, false, t + Duration::from_secs(2)));
         assert!(!p.evaluate(&RunState::Idle, true, false, t + Duration::from_secs(3)));
         assert!(!p.evaluate(&RunState::Idle, true, false, t + Duration::from_secs(5)));
@@ -1942,7 +1957,12 @@ mod tests {
         let mut p = AutoConnectPolicy::new();
         let t = t0();
         assert!(!p.evaluate(&RunState::Idle, false, false, t));
-        assert!(!p.evaluate(&RunState::Building, false, false, t + Duration::from_secs(60)));
+        assert!(!p.evaluate(
+            &RunState::Building,
+            false,
+            false,
+            t + Duration::from_secs(60)
+        ));
     }
 
     #[test]

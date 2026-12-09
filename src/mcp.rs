@@ -5,7 +5,6 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -21,7 +20,7 @@ const RESPAWN_COOLDOWN: Duration = Duration::from_secs(10);
 const EXTERNAL_MAX_FAILURES: u32 = 4;
 
 /// Subset of the binary's `GET /status` document (see crates/deerpunk-mcp).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct McpStatus {
     #[serde(default)]
     pub version: String,
@@ -35,14 +34,14 @@ pub struct McpStatus {
     pub tools: Vec<McpTool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct InspectorState {
     pub connected: bool,
     #[serde(default)]
     pub addr: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct McpTool {
     pub name: String,
     #[serde(default)]
@@ -60,7 +59,8 @@ pub struct McpManager {
     external_failures: u32,
     /// Earliest instant at which the next auto-respawn attempt is allowed.
     next_spawn_at: Option<Instant>,
-    status_rx: Option<Receiver<Result<String, String>>>,
+    /// A `/status` fetch task is in flight (single-request throttle).
+    status_inflight: bool,
     status_req_at: Option<Instant>,
     /// Last successful `/status` document.
     pub status: Option<McpStatus>,
@@ -76,7 +76,7 @@ impl McpManager {
             external: false,
             external_failures: 0,
             next_spawn_at: None,
-            status_rx: None,
+            status_inflight: false,
             status_req_at: None,
             status: None,
             status_err: None,
@@ -89,15 +89,17 @@ impl McpManager {
 
     /// Spawn the server if it is not running yet (auto-start on app launch).
     /// A valid external `deerpunk-mcp` already on the port is adopted instead.
-    pub fn ensure_started(&mut self, inspector_addr: &str) {
+    /// Returns whether anything observable changed (spawned, adopted, or a
+    /// new failure surfaced) so callers notify only then.
+    pub fn ensure_started(&mut self, inspector_addr: &str) -> bool {
         if self.is_running() {
-            return;
+            return false;
         }
         // Back off auto-respawn after a dead child / failed spawn so a port
         // held by garbage cannot turn into an endless spawn loop.
         if let Some(at) = self.next_spawn_at {
             if Instant::now() < at {
-                return;
+                return false;
             }
         }
         // Adopt an externally started server if it answers /status.
@@ -108,7 +110,7 @@ impl McpManager {
                 self.status = Some(status);
                 self.status_err = None;
                 self.next_spawn_at = None;
-                return;
+                return true;
             }
             Err(_) => {} // nothing valid to adopt; try to spawn
         }
@@ -116,10 +118,13 @@ impl McpManager {
             Ok(()) => {
                 self.status_err = None;
                 self.next_spawn_at = None;
+                true
             }
             Err(e) => {
+                let changed = self.status_err.as_deref() != Some(e.as_str());
                 self.status_err = Some(e);
                 self.next_spawn_at = Some(Instant::now() + RESPAWN_COOLDOWN);
+                changed
             }
         }
     }
@@ -190,35 +195,31 @@ impl McpManager {
         Ok(())
     }
 
-    /// Kick off a `/status` request if the previous one is done and old enough.
-    pub fn request_status(&mut self) {
-        if self.status_rx.is_some() {
-            return; // request in flight
+    /// True when a `/status` fetch should fire now (none in flight and the
+    /// previous one is old enough). Marks the request as started; the caller
+    /// runs [`fetch_status`] on a background task and feeds the result to
+    /// [`Self::apply_status`].
+    pub fn status_due(&mut self) -> bool {
+        if self.status_inflight {
+            return false;
         }
         if let Some(at) = self.status_req_at {
             if at.elapsed() < STATUS_MIN_INTERVAL {
-                return;
+                return false;
             }
         }
-        let (tx, rx) = mpsc::channel();
-        let port = self.port;
         self.status_req_at = Some(Instant::now());
-        self.status_rx = Some(rx);
-        std::thread::Builder::new()
-            .name("mcp-status".into())
-            .spawn(move || {
-                let _ = tx.send(http_get_json("127.0.0.1", port, "/status", STATUS_TIMEOUT));
-            })
-            .ok();
+        self.status_inflight = true;
+        true
     }
 
-    /// Drain the pending `/status` reply, if any.
-    pub fn poll(&mut self) {
-        let Some(rx) = self.status_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(body)) => match serde_json::from_str::<McpStatus>(&body) {
+    /// Apply a finished `/status` fetch; returns whether the visible status
+    /// actually changed.
+    pub fn apply_status(&mut self, res: Result<String, String>) -> bool {
+        self.status_inflight = false;
+        let (before, before_err) = (self.status.clone(), self.status_err.clone());
+        match res {
+            Ok(body) => match serde_json::from_str::<McpStatus>(&body) {
                 Ok(status) => {
                     self.status = Some(status);
                     self.status_err = None;
@@ -228,12 +229,9 @@ impl McpManager {
                 }
                 Err(e) => self.note_status_failure(format!("parse /status: {e}")),
             },
-            Ok(Err(e)) => self.note_status_failure(e),
-            Err(mpsc::TryRecvError::Empty) => self.status_rx = Some(rx), // still in flight
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.note_status_failure("status thread died".into())
-            }
+            Err(e) => self.note_status_failure(e),
         }
+        (self.status.clone(), self.status_err.clone()) != (before, before_err)
     }
 
     /// Record a failed `/status` poll; too many consecutive failures while an
@@ -264,6 +262,12 @@ impl Drop for McpManager {
 fn probe_status(port: u16) -> Result<McpStatus, String> {
     let body = http_get_json("127.0.0.1", port, "/status", ADOPT_PROBE_TIMEOUT)?;
     serde_json::from_str::<McpStatus>(&body).map_err(|e| format!("parse /status: {e}"))
+}
+
+/// Blocking `/status` fetch for a running server — run on a background
+/// task; the raw body goes through [`McpManager::apply_status`].
+pub fn fetch_status(port: u16) -> Result<String, String> {
+    http_get_json("127.0.0.1", port, "/status", STATUS_TIMEOUT)
 }
 
 /// Resolve the server binary: env override first, then next to our own exe.

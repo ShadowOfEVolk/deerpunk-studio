@@ -130,7 +130,7 @@ impl Render for StatusBar {
             .scan
             .as_ref()
             .map(|s| s.entries.iter().map(|e| e.size).sum::<u64>());
-        let scanning = state.scan_rx.is_some();
+        let scanning = state.scan_inflight;
         let mcp_port = state.mcp.port();
 
         // `McpManager::is_running` reaps a dead child process, so it needs

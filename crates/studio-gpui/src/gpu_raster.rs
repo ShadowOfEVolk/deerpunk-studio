@@ -66,7 +66,10 @@ impl GpuRaster {
         let source = match std::fs::read_to_string(&shader_path) {
             Ok(src) => src,
             Err(err) => {
-                eprintln!("gpu raster: no {} ({err}) — CPU fallback", shader_path.display());
+                eprintln!(
+                    "gpu raster: no {} ({err}) — CPU fallback",
+                    shader_path.display()
+                );
                 return None;
             }
         };
@@ -81,25 +84,25 @@ impl GpuRaster {
             }
         };
         let instance = wgpu::Instance::default();
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: None,
-            ..Default::default()
-        })) {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("gpu raster: no adapter ({err:?}) — CPU fallback");
-                return None;
-            }
-        };
-        let (device, queue) = match pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor::default(),
-        )) {
-            Ok(dq) => dq,
-            Err(err) => {
-                eprintln!("gpu raster: no device ({err:?}) — CPU fallback");
-                return None;
-            }
-        };
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: None,
+                ..Default::default()
+            })) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("gpu raster: no adapter ({err:?}) — CPU fallback");
+                    return None;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
+                Ok(dq) => dq,
+                Err(err) => {
+                    eprintln!("gpu raster: no device ({err:?}) — CPU fallback");
+                    return None;
+                }
+            };
         let pass = UiPass::new(&device, processed.wgsl);
         Some(Self {
             device,
@@ -186,9 +189,11 @@ impl GpuRaster {
             }
         };
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gpui ui raster"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpui ui raster"),
+            });
         // `UiPass` blits with `LoadOp::Load` (over the in-game scene), so
         // the offscreen target is cleared here every frame.
         clear_target(&mut encoder, &target.view);
@@ -234,9 +239,12 @@ impl GpuRaster {
         self.queue.submit(Some(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        target.readback.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
+        target
+            .readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
         if let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
             eprintln!("gpu raster: poll failed ({err:?}) — CPU fallback");
             return None;
@@ -296,4 +304,3 @@ fn clear_target(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
     });
     drop(pass);
 }
-

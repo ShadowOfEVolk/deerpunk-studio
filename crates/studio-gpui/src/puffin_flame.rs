@@ -755,10 +755,7 @@ fn merge_node(merge: &MergeScope, parent_start_ns: NanoSecond, depth: usize) -> 
 /// Copy-trace trees for every visible thread, in [`FlameOptions::sorted_threads`]
 /// order (so `thread_ix` matches [`FlameLayout::threads`] indices). Raw or
 /// merged scopes per `opts.merge_scopes`.
-pub fn trace_trees(
-    sel: &SelectedFrames,
-    opts: &FlameOptions,
-) -> Vec<(ThreadInfo, Vec<TraceNode>)> {
+pub fn trace_trees(sel: &SelectedFrames, opts: &FlameOptions) -> Vec<(ThreadInfo, Vec<TraceNode>)> {
     opts.sorted_threads(sel.threads.keys().cloned().collect())
         .into_iter()
         .filter(|info| !opts.hidden_threads.contains(&info.name))
@@ -842,7 +839,9 @@ pub fn thread_trace_text(
         return None;
     }
     let total = roots.iter().fold(0, |acc, n| acc.max(n.end_ns))
-        - roots.iter().fold(NanoSecond::MAX, |acc, n| acc.min(n.start_ns));
+        - roots
+            .iter()
+            .fold(NanoSecond::MAX, |acc, n| acc.min(n.start_ns));
     let mut text = format!("{}  {}\n", info.name, format_duration(total));
     let mut body = String::new();
     for root in &roots {
@@ -879,9 +878,7 @@ pub fn span_trace_text(
 ) -> Option<String> {
     fn find<'a>(nodes: &'a [TraceNode], entry: &ScopeEntry) -> Option<&'a TraceNode> {
         nodes.iter().find_map(|node| {
-            if node.id == entry.id
-                && node.start_ns == entry.start_ns
-                && node.end_ns == entry.end_ns
+            if node.id == entry.id && node.start_ns == entry.start_ns && node.end_ns == entry.end_ns
             {
                 Some(node)
             } else {
@@ -919,8 +916,9 @@ mod tests {
 
     use crate::puffin_flame::{
         Filter, FlameLayout, FlameOptions, ScopeStats, SelectedFrames, SortKey, SortOrder, StatRow,
-        build_stat_rows, collect_scope_stats, color_from_duration, format_duration, grid_text,
-        sort_rows, stats_totals, frame_trace_text, span_trace_text, thread_trace_text, trace_trees,
+        build_stat_rows, collect_scope_stats, color_from_duration, format_duration,
+        frame_trace_text, grid_text, sort_rows, span_trace_text, stats_totals, thread_trace_text,
+        trace_trees,
     };
 
     fn scope_id(n: u32) -> ScopeId {
@@ -1270,11 +1268,9 @@ mod tests {
                 &[((leaf, "", base + 10_000_000, base + 50_000_000), vec![])],
             );
             let streams = BTreeMap::from([(th.clone(), StreamInfo::parse(s).expect("parse"))]);
-            view.lock()
-                .add_frame(Arc::new(
-                    puffin::FrameData::new(1000 + i as u64, streams, Vec::new(), true)
-                        .expect("frame"),
-                ));
+            view.lock().add_frame(Arc::new(
+                puffin::FrameData::new(1000 + i as u64, streams, Vec::new(), true).expect("frame"),
+            ));
         }
 
         let fv = view.lock();
@@ -1321,12 +1317,22 @@ Main  100.00 ms
 
         // --- span subtree: root line + children only ---
         let layout = FlameLayout::build(&sel, &FlameOptions::default());
-        let text = span_trace_text(&sel, &FlameOptions::default(), &collection, &layout.scopes[0])
-            .expect("span");
+        let text = span_trace_text(
+            &sel,
+            &FlameOptions::default(),
+            &collection,
+            &layout.scopes[0],
+        )
+        .expect("span");
         assert_eq!(text, "update_world  100.00 ms\n  particles  40.00 ms  40%");
         // The leaf: a single line, no percent (it is the root of its trace).
-        let text = span_trace_text(&sel, &FlameOptions::default(), &collection, &layout.scopes[1])
-            .expect("span");
+        let text = span_trace_text(
+            &sel,
+            &FlameOptions::default(),
+            &collection,
+            &layout.scopes[1],
+        )
+        .expect("span");
         assert_eq!(text, "particles  40.00 ms");
 
         // --- frame copy: one block per thread, blank-line separated ---

@@ -8,6 +8,7 @@ name = "deerpunk-studio"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2"
 gpui-kit = "0.9.1"
 deerpunk-studio = { path = "../.." }
 deerpunk-engine-common = { git = "https://github.com/ShadowOfEVolk/deerpunk" }

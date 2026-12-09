@@ -154,7 +154,6 @@ fn render_entity_click_summons() {
     let mut row2 = big_entity(2, 12);
     row2["name"] = serde_json::json!("second_entity");
     row2["index"] = serde_json::json!(2);
-    let raw = vec![row1.clone(), row2.clone()];
 
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(NoopTextSystem::new()),
@@ -167,23 +166,22 @@ fn render_entity_click_summons() {
         theme::apply(cx);
     });
 
-    let (window, workspace) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(1600.), px(900.)),
-                    })),
-                    focus: false,
-                    show: false,
-                    ..gpui_kit::component::TitleBar::window_options()
-                },
-                cx,
-                |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
-            )
-            .expect("open headless studio window")
-        });
+    let (window, workspace) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1600.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..gpui_kit::component::TitleBar::window_options()
+            },
+            cx,
+            |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
+        )
+        .expect("open headless studio window")
+    });
 
     let (state, bus) = cx.update(|cx| {
         let ws = workspace.read(cx);
@@ -216,10 +214,21 @@ fn render_entity_click_summons() {
         "the Inspector tab must not exist before any entity click"
     );
 
+    let selection = |cx: &mut gpui_kit::HeadlessAppContext| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .selection
+                .as_ref()
+                .map(|s| (s.col.clone(), s.index_str.clone()))
+        })
+    };
+
     // First click: summons the Inspector as a center tab (an add activates
-    // it) and stores the raw row as the detail snapshot.
+    // it) and records the selection (the detail snapshot rides in the
+    // state's `(col, id, rev)` cache, reloaded by the state pump).
     cx.update_window(window, |_, window, cx| {
-        live::select_row(&state, &bus, false, "serverentities", "1", &raw, 0, cx);
+        live::select_row(&state, &bus, "serverentities", "1", cx);
         window.refresh();
     })
     .expect("first entity click");
@@ -228,17 +237,17 @@ fn render_entity_click_summons() {
         (true, true),
         "the first entity click must summon and select the Inspector center tab"
     );
-    assert_eq!(cx.update(|cx| state.read(cx).detail.clone()), Some(raw[0].clone()));
+    assert_eq!(selection(&mut cx), Some(("serverentities".into(), "1".into())));
 
     // Second click on another row: the same tab stays selected (one tab,
-    // not one per entity) and the snapshot follows the new selection.
+    // not one per entity) and the selection follows the new click.
     cx.update_window(window, |_, window, cx| {
-        live::select_row(&state, &bus, false, "serverentities", "2", &raw, 1, cx);
+        live::select_row(&state, &bus, "serverentities", "2", cx);
         window.refresh();
     })
     .expect("second entity click");
     assert_eq!(tab(&mut cx), (true, true));
-    assert_eq!(cx.update(|cx| state.read(cx).detail.clone()), Some(raw[1].clone()));
+    assert_eq!(selection(&mut cx), Some(("serverentities".into(), "2".into())));
 }
 
 #[test]
@@ -270,23 +279,22 @@ fn run_live_rows_click() {
 
     let state = cx.update(|cx| cx.new(|_| state::StudioState::new()));
     let bus = cx.update(|cx| cx.new(|_| live::LiveBus::new()));
-    let (window, _panel) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(1200.), px(800.)),
-                    })),
-                    focus: false,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| live::LivePanel::new(state.clone(), bus.clone(), cx)),
-            )
-            .expect("open headless live window")
-        });
+    let (window, _panel) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1200.), px(800.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            |_, cx| cx.new(|cx| live::LivePanel::new(state.clone(), bus.clone(), cx)),
+        )
+        .expect("open headless live window")
+    });
 
     // One list+get collection with three positioned rows.
     let rows: Vec<serde_json::Value> = (0..3)
@@ -300,7 +308,6 @@ fn run_live_rows_click() {
             })
         })
         .collect();
-    let raw = rows.clone();
     cx.update(|cx| {
         state.update(cx, |s, _| {
             s.collections = vec![entities_descriptor(true)];
@@ -316,7 +323,7 @@ fn run_live_rows_click() {
     // Click the second row (get-mode): the selection is recorded the same
     // way the row's on_click records it.
     cx.update_window(window, |_, _, cx| {
-        live::select_row(&state, &bus, true, "serverentities", "2", &raw, 1, cx);
+        live::select_row(&state, &bus, "serverentities", "2", cx);
     })
     .expect("entity click");
     let selection = cx.update(|cx| {
@@ -773,7 +780,11 @@ fn files_tree_folder_click_toggles_and_persists(cx: &mut gpui::TestAppContext) {
 
     // A folder that vanishes from a scan drops its stale toggle: rescanning
     // without `blocks/`, then back, leaves the folder collapsed by default.
-    set_scan(window, &state, vec![entry("a.txt"), entry("textures/ui.png")]);
+    set_scan(
+        window,
+        &state,
+        vec![entry("a.txt"), entry("textures/ui.png")],
+    );
     set_scan(window, &state, scan_full());
     let blocks_again = window
         .debug_bounds("files-row-textures/blocks")

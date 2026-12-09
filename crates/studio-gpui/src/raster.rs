@@ -213,4 +213,3 @@ fn raster_tri(
         }
     }
 }
-

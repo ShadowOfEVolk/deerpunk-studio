@@ -168,10 +168,10 @@ mod tests {
     fn non_compiler_lines_are_skipped() {
         // The rest of cargo's stdout stream.
         assert!(parse_compiler_message(r#"{"reason":"build-finished","success":true}"#).is_none());
-        assert!(parse_compiler_message(
-            r#"{"reason":"compiler-artifact","target":{"kind":["bin"]}}"#
-        )
-        .is_none());
+        assert!(
+            parse_compiler_message(r#"{"reason":"compiler-artifact","target":{"kind":["bin"]}}"#)
+                .is_none()
+        );
         // And whatever a broken tool manages to print there.
         assert!(parse_compiler_message("").is_none());
         assert!(parse_compiler_message("not json at all").is_none());
@@ -190,9 +190,8 @@ mod tests {
         );
         // ICE headings carry the words in the level string itself.
         assert_eq!(
-            parse_compiler_message(&make("error: internal compiler error: crashed in nf")).map(
-                |d| d.severity
-            ),
+            parse_compiler_message(&make("error: internal compiler error: crashed in nf"))
+                .map(|d| d.severity),
             Some(DiagSeverity::Error)
         );
         assert_eq!(

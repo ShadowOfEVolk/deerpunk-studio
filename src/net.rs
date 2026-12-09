@@ -1,16 +1,20 @@
 //! WebSocket connection to the engine inspector server
 //! (`deerpunk-inspector-protocol`, JSON-RPC over WS, default `127.0.0.1:9000`).
 //!
-//! One background thread owns the socket; the UI polls via channels.
+//! One background thread owns the socket; the UI consumes events straight
+//! off an async channel (`recv().await` — no polling loop on the UI side).
 //! Commands sent while connecting are queued and flushed on connect.
 
 use std::net::TcpStream;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender, unbounded};
 use tungstenite::{Message, WebSocket};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Socket read timeout while live: bounds how long the reader thread can sit
+/// between command checks. UI latency for `Send` is at most this.
 pub const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,21 +38,21 @@ pub enum NetEvent {
 }
 
 pub struct NetClient {
-    tx: Sender<NetCmd>,
-    rx: Receiver<NetEvent>,
+    tx: std::sync::mpsc::Sender<NetCmd>,
+    ev: AsyncReceiver<NetEvent>,
 }
 
 impl NetClient {
     pub fn new() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = unbounded();
         std::thread::Builder::new()
             .name("inspector-ws".into())
             .spawn(move || run(cmd_rx, event_tx))
             .expect("spawn inspector-ws thread");
         Self {
             tx: cmd_tx,
-            rx: event_rx,
+            ev: event_rx,
         }
     }
 
@@ -56,17 +60,10 @@ impl NetClient {
         let _ = self.tx.send(cmd);
     }
 
-    /// Drain all pending events; non-blocking.
-    pub fn poll(&self) -> Vec<NetEvent> {
-        let mut out = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => out.push(ev),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        out
+    /// Cloneable handle for an event-drain task: `recv().await` wakes only
+    /// when the socket thread actually produced something.
+    pub fn events(&self) -> AsyncReceiver<NetEvent> {
+        self.ev.clone()
     }
 }
 
@@ -75,7 +72,7 @@ enum Loop {
     Live(WebSocket<TcpStream>),
 }
 
-fn run(cmd_rx: Receiver<NetCmd>, event_tx: Sender<NetEvent>) {
+fn run(cmd_rx: Receiver<NetCmd>, ev: AsyncSender<NetEvent>) {
     let mut state = Loop::Idle;
     let mut queued: Vec<String> = Vec::new();
 
@@ -104,23 +101,23 @@ fn run(cmd_rx: Receiver<NetCmd>, event_tx: Sender<NetEvent>) {
                         let _ = ws.close(None);
                         state = Loop::Idle;
                     }
-                    let _ = event_tx.send(NetEvent::State(ConnState::Connecting));
+                    let _ = ev.send_blocking(NetEvent::State(ConnState::Connecting));
                     match connect(&host, port) {
                         Ok(ws) => {
                             state = Loop::Live(ws);
-                            let _ = event_tx.send(NetEvent::State(ConnState::Connected));
+                            let _ = ev.send_blocking(NetEvent::State(ConnState::Connected));
                             for line in std::mem::take(&mut queued) {
                                 if let Loop::Live(ws) = &mut state {
                                     if push_text(ws, &line).is_err() {
                                         state = Loop::Idle;
-                                        let _ =
-                                            event_tx.send(NetEvent::State(ConnState::Disconnected));
+                                        let _ = ev
+                                            .send_blocking(NetEvent::State(ConnState::Disconnected));
                                     }
                                 }
                             }
                         }
                         Err(e) => {
-                            let _ = event_tx.send(NetEvent::State(ConnState::Error(e)));
+                            let _ = ev.send_blocking(NetEvent::State(ConnState::Error(e)));
                         }
                     }
                 }
@@ -129,7 +126,7 @@ fn run(cmd_rx: Receiver<NetCmd>, event_tx: Sender<NetEvent>) {
                         let _ = ws.close(None);
                         state = Loop::Idle;
                     }
-                    let _ = event_tx.send(NetEvent::State(ConnState::Disconnected));
+                    let _ = ev.send_blocking(NetEvent::State(ConnState::Disconnected));
                 }
                 NetCmd::Send(line) => match &mut state {
                     Loop::Live(ws) => {
@@ -146,22 +143,23 @@ fn run(cmd_rx: Receiver<NetCmd>, event_tx: Sender<NetEvent>) {
                 let _ = ws.close(None);
                 state = Loop::Idle;
             }
-            let _ = event_tx.send(NetEvent::State(ConnState::Disconnected));
+            let _ = ev.send_blocking(NetEvent::State(ConnState::Disconnected));
         }
 
-        // Read pass.
+        // Read pass: blocks up to POLL_TIMEOUT, so an idle live connection
+        // costs one wakeup per timeout — not a spin.
         match &mut state {
             Loop::Live(ws) => loop {
                 match ws.read() {
                     Ok(Message::Text(t)) => {
-                        let _ = event_tx.send(NetEvent::Line(t.as_str().to_string()));
+                        let _ = ev.send_blocking(NetEvent::Line(t.as_str().to_string()));
                     }
                     Ok(Message::Ping(p)) => {
                         let _ = ws.send(Message::Pong(p));
                     }
                     Ok(Message::Close(_)) | Ok(_) => {
                         state = Loop::Idle;
-                        let _ = event_tx.send(NetEvent::State(ConnState::Disconnected));
+                        let _ = ev.send_blocking(NetEvent::State(ConnState::Disconnected));
                         break;
                     }
                     Err(tungstenite::Error::Io(e))
@@ -171,7 +169,7 @@ fn run(cmd_rx: Receiver<NetCmd>, event_tx: Sender<NetEvent>) {
                     }
                     Err(_) => {
                         state = Loop::Idle;
-                        let _ = event_tx.send(NetEvent::State(ConnState::Disconnected));
+                        let _ = ev.send_blocking(NetEvent::State(ConnState::Disconnected));
                         break;
                     }
                 }
@@ -201,8 +199,8 @@ fn connect(host: &str, port: u16) -> Result<WebSocket<TcpStream>, String> {
         .set_write_timeout(Some(POLL_TIMEOUT))
         .map_err(|e| format!("write timeout: {e}"))?;
     let url = format!("ws://{addr}");
-    let (ws, _resp) =
-        tungstenite::client::client(url.as_str(), stream).map_err(|e| format!("handshake: {e}"))?;
+    let (ws, _resp) = tungstenite::client::client(url.as_str(), stream)
+        .map_err(|e| format!("handshake: {e}"))?;
     Ok(ws)
 }
 
@@ -218,7 +216,8 @@ mod tests {
     #[test]
     fn client_polls_without_server() {
         let client = NetClient::new();
-        assert!(client.poll().is_empty());
+        let events = client.events();
+        assert!(events.try_recv().is_err());
         // Connecting to a dead port yields an error state event.
         client.cmd(NetCmd::Connect {
             host: "127.0.0.1".into(),
@@ -226,11 +225,7 @@ mod tests {
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let events = client.poll();
-            if events
-                .iter()
-                .any(|ev| matches!(ev, NetEvent::State(ConnState::Error(_))))
-            {
+            if let Ok(NetEvent::State(ConnState::Error(_))) = events.try_recv() {
                 break;
             }
             assert!(

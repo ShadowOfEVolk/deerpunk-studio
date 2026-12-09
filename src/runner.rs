@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::diagnostics::push_diags;
@@ -72,20 +72,24 @@ enum Cmd {
     Input(String),
 }
 
+/// Async sender side of the event stream (`send_blocking` from the runner
+/// thread; the UI awaits `recv()` — wake on event, no polling).
+pub type EventTx = async_channel::Sender<Event>;
+
 pub struct Runner {
-    cmd_tx: Sender<Cmd>,
-    ev_rx: Receiver<Event>,
+    cmd_tx: mpsc::Sender<Cmd>,
+    ev: async_channel::Receiver<Event>,
 }
 
 impl Runner {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (ev_tx, ev_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = async_channel::unbounded();
         std::thread::Builder::new()
             .name("instance-runner".into())
             .spawn(move || run(cmd_rx, ev_tx))
             .expect("spawn instance-runner thread");
-        Self { cmd_tx, ev_rx }
+        Self { cmd_tx, ev: ev_rx }
     }
 
     pub fn start(&self, plan: InstancePlan) {
@@ -101,12 +105,10 @@ impl Runner {
         let _ = self.cmd_tx.send(Cmd::Input(line));
     }
 
-    pub fn poll(&self) -> Vec<Event> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.ev_rx.try_recv() {
-            out.push(ev);
-        }
-        out
+    /// Cloneable handle for an event-drain task: `recv().await` wakes only
+    /// when the runner thread actually produced something.
+    pub fn events(&self) -> async_channel::Receiver<Event> {
+        self.ev.clone()
     }
 }
 
@@ -116,7 +118,7 @@ impl Default for Runner {
     }
 }
 
-fn run(cmd_rx: Receiver<Cmd>, ev: Sender<Event>) {
+fn run(cmd_rx: Receiver<Cmd>, ev: EventTx) {
     loop {
         // Idle: block until a run request; other commands are meaningless here.
         match cmd_rx.recv() {
@@ -137,9 +139,9 @@ enum Outcome {
 
 /// Execute the whole pipeline; returns when the engine exits or the pipeline
 /// fails/is stopped.
-fn pipeline(plan: &InstancePlan, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) {
-    let _ = ev.send(Event::State(RunState::Building));
-    let _ = ev.send(Event::Note(format!(
+fn pipeline(plan: &InstancePlan, cmd_rx: &Receiver<Cmd>, ev: &EventTx) {
+    let _ = ev.send_blocking(Event::State(RunState::Building));
+    let _ = ev.send_blocking(Event::Note(format!(
         "[studio] profile `{}` — engine {}, game {}",
         plan.profile.label, plan.profile.engine_profile, plan.profile.game_profile
     )));
@@ -181,28 +183,28 @@ fn pipeline(plan: &InstancePlan, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) {
     step_launch_engine(plan, cmd_rx, ev, &mut steps, 3);
 }
 
-fn stop_idle(ev: &Sender<Event>) {
-    let _ = ev.send(Event::Note("[studio] run aborted".to_string()));
-    let _ = ev.send(Event::State(RunState::Idle));
+fn stop_idle(ev: &EventTx) {
+    let _ = ev.send_blocking(Event::Note("[studio] run aborted".to_string()));
+    let _ = ev.send_blocking(Event::State(RunState::Idle));
 }
 
-fn set_step(steps: &mut [Step], ev: &Sender<Event>, idx: usize, state: StepState) {
+fn set_step(steps: &mut [Step], ev: &EventTx, idx: usize, state: StepState) {
     if let Some(s) = steps.get_mut(idx) {
         s.state = state.clone();
-        let _ = ev.send(Event::Step(idx, state));
+        let _ = ev.send_blocking(Event::Step(idx, state));
     }
 }
 
 fn step_build_gamelibs(
     plan: &InstancePlan,
     cmd_rx: &Receiver<Cmd>,
-    ev: &Sender<Event>,
+    ev: &EventTx,
     steps: &mut [Step],
     idx: usize,
 ) -> Outcome {
     if plan.gamelibs.is_empty() {
         set_step(steps, ev, idx, StepState::Ok);
-        let _ = ev.send(Event::Note(
+        let _ = ev.send_blocking(Event::Note(
             "[studio] no [launch].gamelibs in deerpunk.toml — skipping game build".to_string(),
         ));
         return Outcome::Ok;
@@ -233,7 +235,7 @@ fn step_build_gamelibs(
 
 fn step_install_gamelibs(
     plan: &InstancePlan,
-    ev: &Sender<Event>,
+    ev: &EventTx,
     steps: &mut [Step],
     idx: usize,
 ) -> Outcome {
@@ -252,28 +254,28 @@ fn step_install_gamelibs(
             .join(&lib.slot)
             .join(format!("{}{}", lib.artifact, lib_suffix));
         if !src.is_file() {
-            let _ = ev.send(Event::Note(format!(
+            let _ = ev.send_blocking(Event::Note(format!(
                 "[studio] missing artifact {}",
                 src.display()
             )));
             set_step(steps, ev, idx, StepState::Failed("artifact missing".into()));
-            let _ = ev.send(Event::State(RunState::Failed("game build failed".into())));
+            let _ = ev.send_blocking(Event::State(RunState::Failed("game build failed".into())));
             return Outcome::Failed;
         }
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::copy(&src, &dst) {
-            let _ = ev.send(Event::Note(format!(
+            let _ = ev.send_blocking(Event::Note(format!(
                 "[studio] copy {} → {}: {e}",
                 src.display(),
                 dst.display()
             )));
             set_step(steps, ev, idx, StepState::Failed("copy failed".into()));
-            let _ = ev.send(Event::State(RunState::Failed("install failed".into())));
+            let _ = ev.send_blocking(Event::State(RunState::Failed("install failed".into())));
             return Outcome::Failed;
         }
-        let _ = ev.send(Event::Note(format!(
+        let _ = ev.send_blocking(Event::Note(format!(
             "[studio] installed {} → {}",
             src.display(),
             dst.display()
@@ -286,7 +288,7 @@ fn step_install_gamelibs(
 fn step_build_engine(
     plan: &InstancePlan,
     cmd_rx: &Receiver<Cmd>,
-    ev: &Sender<Event>,
+    ev: &EventTx,
     steps: &mut [Step],
     idx: usize,
 ) -> Outcome {
@@ -312,7 +314,7 @@ fn step_build_engine(
 fn build_outcome(
     result: PumpResult,
     steps: &mut [Step],
-    ev: &Sender<Event>,
+    ev: &EventTx,
     idx: usize,
     fail_msg: &str,
 ) -> Outcome {
@@ -328,7 +330,7 @@ fn build_outcome(
                 idx,
                 StepState::Failed(format!("exit code {code}")),
             );
-            let _ = ev.send(Event::State(RunState::Failed(fail_msg.to_string())));
+            let _ = ev.send_blocking(Event::State(RunState::Failed(fail_msg.to_string())));
             Outcome::Failed
         }
         PumpResult::Stopped => Outcome::Stopped,
@@ -338,7 +340,7 @@ fn build_outcome(
 fn step_launch_engine(
     plan: &InstancePlan,
     cmd_rx: &Receiver<Cmd>,
-    ev: &Sender<Event>,
+    ev: &EventTx,
     steps: &mut [Step],
     idx: usize,
 ) {
@@ -353,7 +355,7 @@ fn step_launch_engine(
                 plan.engine_dir.display()
             )),
         );
-        let _ = ev.send(Event::State(RunState::Failed("engine repo missing".into())));
+        let _ = ev.send_blocking(Event::State(RunState::Failed("engine repo missing".into())));
         return;
     }
 
@@ -394,12 +396,12 @@ fn step_launch_engine(
         cmd.env(k, v);
     }
 
-    let _ = ev.send(Event::State(RunState::Running));
+    let _ = ev.send_blocking(Event::State(RunState::Running));
     match pump(&mut cmd, cmd_rx, ev) {
         PumpResult::Exited(0) => {
             set_step(steps, ev, idx, StepState::Ok);
-            let _ = ev.send(Event::Exited(0));
-            let _ = ev.send(Event::State(RunState::Idle));
+            let _ = ev.send_blocking(Event::Exited(0));
+            let _ = ev.send_blocking(Event::State(RunState::Idle));
         }
         PumpResult::Exited(code) => {
             set_step(
@@ -408,15 +410,15 @@ fn step_launch_engine(
                 idx,
                 StepState::Failed(format!("exit code {code}")),
             );
-            let _ = ev.send(Event::Exited(code));
-            let _ = ev.send(Event::State(RunState::Failed(format!(
+            let _ = ev.send_blocking(Event::Exited(code));
+            let _ = ev.send_blocking(Event::State(RunState::Failed(format!(
                 "engine exited with {code}"
             ))));
         }
         PumpResult::Stopped => {
             set_step(steps, ev, idx, StepState::Ok);
-            let _ = ev.send(Event::Note("[studio] instance stopped".to_string()));
-            let _ = ev.send(Event::State(RunState::Idle));
+            let _ = ev.send_blocking(Event::Note("[studio] instance stopped".to_string()));
+            let _ = ev.send_blocking(Event::State(RunState::Idle));
         }
     }
 }
@@ -428,11 +430,11 @@ enum PumpResult {
 
 /// Spawn `cmd` under a PTY and pump its output to the console until exit or
 /// Stop. Console input (`Cmd::Input`) is forwarded only for the engine.
-fn pump(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> PumpResult {
+fn pump(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &EventTx) -> PumpResult {
     let mut session = match PtySession::spawn(cmd) {
         Ok(s) => s,
         Err(e) => {
-            let _ = ev.send(Event::Note(format!("[studio] {e}")));
+            let _ = ev.send_blocking(Event::Note(format!("[studio] {e}")));
             return PumpResult::Exited(1);
         }
     };
@@ -459,12 +461,12 @@ fn pump(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> PumpRe
                 }
             }
             Ok(n) => {
-                let _ = ev.send(Event::Console(buf[..n].to_vec()));
+                let _ = ev.send_blocking(Event::Console(buf[..n].to_vec()));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
                 crate::pty::debug_log(&format!("pty read error: {e}"));
-                let _ = ev.send(Event::Note(format!("[studio] pty read: {e}")));
+                let _ = ev.send_blocking(Event::Note(format!("[studio] pty read: {e}")));
                 let status = session.child.wait();
                 crate::pty::debug_log(&format!("pump exit after read error: {status:?}"));
                 return finish_pump(exit_code(&status), stopped);
@@ -477,14 +479,14 @@ fn pump(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> PumpRe
                 Ok(Cmd::Stop) => {
                     if !stopped {
                         stopped = true;
-                        let _ = ev.send(Event::State(RunState::Stopping));
+                        let _ = ev.send_blocking(Event::State(RunState::Stopping));
                         session.terminate();
                         stop_deadline = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
                 Ok(Cmd::Input(line)) => {
                     if let Err(e) = session.send_line(&line) {
-                        let _ = ev.send(Event::Note(format!("[studio] stdin: {e}")));
+                        let _ = ev.send_blocking(Event::Note(format!("[studio] stdin: {e}")));
                     }
                 }
                 Ok(Cmd::Start(_)) => {} // ignored while busy
@@ -529,7 +531,7 @@ fn finish_pump(code: i32, stopped: bool) -> PumpResult {
 /// keeps streaming to `Event::Console` exactly like the PTY path. Builds
 /// take no console input; a Stop SIGTERMs cargo's process group and
 /// escalates to SIGKILL, mirroring the PTY stop.
-fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> PumpResult {
+fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &EventTx) -> PumpResult {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -544,7 +546,7 @@ fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = ev.send(Event::Note(format!("[studio] {e}")));
+            let _ = ev.send_blocking(Event::Note(format!("[studio] {e}")));
             return PumpResult::Exited(1);
         }
     };
@@ -567,7 +569,7 @@ fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> 
                 Ok(Cmd::Stop) => {
                     if !stopped {
                         stopped = true;
-                        let _ = ev.send(Event::State(RunState::Stopping));
+                        let _ = ev.send_blocking(Event::State(RunState::Stopping));
                         signal_build(&mut child, StopSig::Term);
                         stop_deadline = Some(Instant::now() + Duration::from_secs(3));
                     }
@@ -588,15 +590,13 @@ fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> 
         // pass per tick; JSON lines never reach Event::Console by
         // construction (separate streams).
         drain_pipe(&err_rx, &mut |chunk| {
-            let _ = ev.send(Event::Console(chunk));
+            let _ = ev.send_blocking(Event::Console(chunk));
         });
-        drain_pipe(&json_rx, &mut |chunk| feed_json_lines(&mut json_buf, &chunk));
+        drain_pipe(&json_rx, &mut |chunk| {
+            feed_json_lines(&mut json_buf, &chunk)
+        });
 
-        if child
-            .try_wait()
-            .map(|s| s.is_some())
-            .unwrap_or(false)
-        {
+        if child.try_wait().map(|s| s.is_some()).unwrap_or(false) {
             let status = child.wait();
             // The pipes closed at exit; flush whatever the reader threads
             // still have in flight, then the unterminated tail line.
@@ -607,7 +607,7 @@ fn pump_build(cmd: &mut Command, cmd_rx: &Receiver<Cmd>, ev: &Sender<Event>) -> 
             let mut json_open = true;
             while (err_open || json_open) && Instant::now() < flush_deadline {
                 err_open = drain_pipe(&err_rx, &mut |chunk| {
-                    let _ = ev.send(Event::Console(chunk));
+                    let _ = ev.send_blocking(Event::Console(chunk));
                 });
                 json_open = drain_pipe(&json_rx, &mut |chunk| {
                     feed_json_lines(&mut json_buf, &chunk)
@@ -758,7 +758,10 @@ mod tests {
         feed_json_lines(&mut buf, &line.as_bytes()[..20]);
         feed_json_lines(&mut buf, &line.as_bytes()[20..]);
         feed_json_lines(&mut buf, b"\n");
-        assert!(buf.is_empty(), "line terminator must fully consume the buffer");
+        assert!(
+            buf.is_empty(),
+            "line terminator must fully consume the buffer"
+        );
         let diag = drain_diags()
             .into_iter()
             .find(|d| d.message == "chunked")
@@ -769,7 +772,10 @@ mod tests {
 
         // Unparsable lines and non-compiler reasons are dropped, not shown.
         let mut buf = Vec::new();
-        feed_json_lines(&mut buf, b"garbage on stdout\n{\"reason\":\"build-finished\",\"success\":true}\n");
+        feed_json_lines(
+            &mut buf,
+            b"garbage on stdout\n{\"reason\":\"build-finished\",\"success\":true}\n",
+        );
         assert!(buf.is_empty());
         assert!(!drain_diags().iter().any(|d| d.message.contains("garbage")));
     }

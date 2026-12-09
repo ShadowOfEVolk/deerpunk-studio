@@ -12,7 +12,7 @@ use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, panel_handle,
 };
 #[cfg(test)]
-use gpui_kit::component::dock::{PanelId, PaneRef};
+use gpui_kit::component::dock::{PaneRef, PanelId};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -26,7 +26,7 @@ use crate::live::{InspectEntity, LiveBus, LivePanel};
 use crate::puffin::PuffinPanel;
 use crate::rail::{Rail, RailEvent, RailView};
 use crate::rmlui::RmluiPanel;
-use crate::state::{StudioState, spawn_pump};
+use crate::state::{StudioState, spawn_drains};
 use crate::statusbar::StatusBar;
 use crate::topbar::TopBar;
 use crate::viewers::{OpenFile, ViewerBus, ViewersPanel};
@@ -63,7 +63,7 @@ impl Workspace {
         skin.set_toggle_button_visible(false, cx);
 
         let state = cx.new(|_| StudioState::new());
-        spawn_pump(state.clone(), cx);
+        spawn_drains(state.clone(), cx);
 
         let bus = cx.new(|_| ViewerBus::new());
         let live_bus = cx.new(|_| LiveBus::new());

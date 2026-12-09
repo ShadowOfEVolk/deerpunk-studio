@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -27,7 +26,7 @@ use deerpunk_studio::net::ConnState;
 use deerpunk_studio::protocol::{self, CollectionDescriptor, CollectionMode};
 
 use crate::fa;
-use crate::state::StudioState;
+use crate::state::{EntityRow, StudioState};
 use crate::theme;
 
 /// Sidebar column width (egui `Panel::left("sidebar").default_size(250.0)`).
@@ -42,6 +41,17 @@ const NAME_SIZE: f32 = 12.5;
 const POS_SIZE: f32 = 10.;
 /// Small header/pill text (egui `theme::small`).
 const LABEL_SIZE: f32 = 11.;
+/// Tree indent per depth level: one chevron cell wide, so children line up
+/// under their parent's chevron.
+const INDENT_STEP: f32 = 12.;
+/// Base left/right padding of an entity row (the old `px_2`).
+const ROW_PAD: f32 = 8.;
+/// Width of the chevron/spacer tree cell.
+const ARROW_W: f32 = 12.;
+/// FA6 solid chevron-right — the collapsed-tree glyph; `fa::CHEVRON_DOWN`
+/// is its expanded counterpart. Exported by the embedded font's cmap
+/// (same candidate set as the glyphs above).
+const CHEVRON_RIGHT: char = '\u{f054}';
 
 // FA6 solid glyphs not yet exported by `crate::fa`, verified against the
 // embedded font's cmap (candidates to migrate into fa.rs).
@@ -106,15 +116,21 @@ fn name_or_first(name: &str, first: &str) -> String {
 /// One visible row's precomputed render data (the egui sidebar recomputed
 /// these per frame too).
 struct RowModel {
-    /// Click index, stringified cell of the collection's `id_field`.
+    /// Click index, stringified cell of the collection's `id_field` (legacy
+    /// path) or the entity id (entity-tree path).
     index_str: String,
     display_name: String,
     /// Classname: prefabId through `prefab_map`, legacy `prefab` string.
     classname: Option<String>,
     position: Option<[f32; 3]>,
-    /// Index into [`SidebarData::raw`]; non-get collections stash the whole
-    /// row as the detail on click (egui `app.detail = Some(row.clone())`).
-    raw_ix: usize,
+    /// Tree depth for the visual indent (entity path only; legacy rows sit
+    /// at depth 0). Uniform list stays flat — the depth is pure padding.
+    depth: usize,
+    /// The entity has children in `parent_index` — the arrow slot renders
+    /// an actual chevron instead of a spacer.
+    has_children: bool,
+    /// Current expand state of this row's children (entity path only).
+    expanded: bool,
 }
 
 /// Everything the sidebar renders for the active collection's list.
@@ -124,15 +140,138 @@ struct SidebarData {
     /// Unfiltered row count — the header badge (egui showed `rows.len()`).
     total: usize,
     models: Vec<RowModel>,
-    raw: Vec<Value>,
+    /// Entity-tree mode: rows carry depth/children and get the ▸/▾ slot.
+    tree: bool,
 }
 
-/// Visible rows for a collection: display data resolved like the egui
-/// sidebar (first cell, display name through the prefab map, `id_field`
-/// click index, position) with the filter applied over
-/// `{first} {name} {display_name}`. `None` when the collection has no
-/// cached list yet (egui's early-return header branch).
+/// Visible rows for a collection. Get-mode collections (the entity trees)
+/// read the delta-synced [`crate::state`] API: `collection_rows` for the
+/// flat entity list, `parent_index` for children, `expanded`/`depth_of`
+/// for the visible tree — an empty filter renders the depth-first tree
+/// (roots = `parent == None`, an expanded parent splices its direct
+/// children right after it at depth+1), a non-empty filter renders the
+/// flat filtered list like the legacy path. Other collections keep the
+/// legacy raw-JSON resolution (first cell, display name through the
+/// prefab map, `id_field` click index, position) with the filter applied
+/// over `{first} {name} {display_name}`. `None` when the collection has
+/// no cached list yet (egui's early-return header branch).
 fn snapshot(state: &StudioState, id: &str, filter: &str) -> Option<SidebarData> {
+    let desc = state.collections.iter().find(|c| c.id == id);
+    let get_mode = desc
+        .map(|c| c.modes.contains(&CollectionMode::Get))
+        .unwrap_or(false);
+    let label = desc
+        .map(|c| c.label.clone())
+        .unwrap_or_else(|| id.to_string());
+    // Entity collections serve from the delta-synced rows (empty until the
+    // first snapshot lands); other collections stay gated on the cached
+    // legacy list (egui's early-return header branch).
+    if get_mode {
+        return Some(entity_snapshot(state, id, filter, label, get_mode));
+    }
+    if state.lists.contains_key(id) {
+        return legacy_snapshot(state, id, filter, label, get_mode);
+    }
+    None
+}
+
+/// Entity-tree snapshot over the delta-synced state API (see [`snapshot`]).
+fn entity_snapshot(
+    state: &StudioState,
+    id: &str,
+    filter: &str,
+    label: String,
+    get_mode: bool,
+) -> SidebarData {
+    let lowered = filter.to_lowercase();
+    let rows = state.collection_rows(id);
+    let children = state.parent_index(id);
+
+    // (row index into `rows`, depth, has children, expanded)
+    let mut visible: Vec<(usize, usize, bool, bool)> = Vec::new();
+    if lowered.is_empty() {
+        // Depth-first walk: roots in row order; an expanded parent
+        // splices its direct children right after it (uniform_list
+        // stays flat — the depth is only a visual indent).
+        fn walk(
+            state: &StudioState,
+            rows: &[EntityRow],
+            children: &HashMap<u64, Vec<u64>>,
+            id: u64,
+            depth: usize,
+            out: &mut Vec<(usize, usize, bool, bool)>,
+        ) {
+            let Some(ix) = rows.iter().position(|r| r.id == id) else {
+                return;
+            };
+            let kids = children.get(&id).map_or(false, |c| !c.is_empty());
+            let expanded = state.expanded(id);
+            out.push((ix, depth, kids, expanded));
+            if kids && expanded {
+                for child in &children[&id] {
+                    walk(state, rows, children, *child, depth + 1, out);
+                }
+            }
+        }
+        for (ix, row) in rows.iter().enumerate() {
+            if row.parent.is_none() {
+                walk(state, rows, children, row.id, 0, &mut visible);
+            }
+        }
+    } else {
+        // Flat filtered list, like the legacy path (no arrows, no indent).
+        for (ix, row) in rows.iter().enumerate() {
+            let hay = format!(
+                "{} {}",
+                row.name,
+                row.classname.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            if hay.contains(&lowered) {
+                visible.push((ix, 0, false, false));
+            }
+        }
+    }
+
+    let models = visible
+        .iter()
+        .map(|&(ix, depth, has_children, expanded)| {
+            let row = &rows[ix];
+            RowModel {
+                index_str: row.id.to_string(),
+                display_name: row.name.clone(),
+                classname: row.classname.clone(),
+                // The engine reports a position only when the entity has
+                // one; missing arrives as the zero vector.
+                position: if row.pos == [0.; 3] {
+                    None
+                } else {
+                    Some(row.pos)
+                },
+                depth,
+                has_children,
+                expanded,
+            }
+        })
+        .collect();
+    SidebarData {
+        label,
+        get_mode,
+        total: rows.len(),
+        models,
+        tree: true,
+    }
+}
+
+/// Legacy raw-JSON snapshot (non-entity collections): display data
+/// resolved like the egui sidebar.
+fn legacy_snapshot(
+    state: &StudioState,
+    id: &str,
+    filter: &str,
+    label: String,
+    get_mode: bool,
+) -> Option<SidebarData> {
     let result = state.lists.get(id)?;
     let desc = state.collections.iter().find(|c| c.id == id);
     let rows = protocol::list_rows(result);
@@ -141,7 +280,6 @@ fn snapshot(state: &StudioState, id: &str, filter: &str) -> Option<SidebarData> 
     let lowered = filter.to_lowercase();
 
     let mut models = Vec::new();
-    let mut raw = Vec::new();
     for row in rows.iter() {
         let first = keys
             .first()
@@ -168,38 +306,24 @@ fn snapshot(state: &StudioState, id: &str, filter: &str) -> Option<SidebarData> 
             display_name,
             classname,
             position: protocol::row_position(row),
-            raw_ix: raw.len(),
+            depth: 0,
+            has_children: false,
+            expanded: false,
         });
-        raw.push(row.clone());
     }
     Some(SidebarData {
-        label: desc
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| id.to_string()),
-        get_mode: desc
-            .map(|c| c.modes.contains(&CollectionMode::Get))
-            .unwrap_or(false),
+        label,
+        get_mode,
         total: rows.len(),
         models,
-        raw,
+        tree: false,
     })
 }
 
 /// Activate a collection — the egui rail-switch path: set the active id and
 /// fetch immediately when the cached list is stale (`ensure_active_list`).
-/// `state.ensure_active_list` is private to state.rs, so the stale check is
-/// inlined here against the same fields.
 fn activate(state: &Entity<StudioState>, id: &str, cx: &mut App) {
-    state.update(cx, |s, _| {
-        s.active_collection = Some(id.to_string());
-        let stale = match s.last_fetch.get(id) {
-            None => true,
-            Some(t) => s.refresh_ms > 0 && t.elapsed() >= Duration::from_millis(s.refresh_ms),
-        };
-        if stale {
-            s.request_refresh();
-        }
-    });
+    state.update(cx, |s, _| s.set_active_collection(id));
 }
 
 // ----------------------------------------------------------------- inspect bus
@@ -228,26 +352,19 @@ impl LiveBus {
 impl EventEmitter<InspectEntity> for LiveBus {}
 
 /// Body of the entity-row click (shared with the headless tests, which
-/// cannot synthesize mouse events): apply the selection to `state` —
-/// get-mode collections request the detail snapshot, list-only collections
-/// show the raw row (egui's click branch) — and ping `bus` so the
+/// cannot synthesize mouse events): apply the selection to `state` — the
+/// detail snapshot itself rides in the state's `(col, id, rev)` cache, the
+/// state reloads stale entries on the next tick — and ping `bus` so the
 /// workspace summons the Inspector center tab.
 pub(crate) fn select_row(
     state: &Entity<StudioState>,
     bus: &Entity<LiveBus>,
-    get_mode: bool,
     col: &str,
     index_str: &str,
-    raw: &[Value],
-    raw_ix: usize,
     cx: &mut App,
 ) {
     state.update(cx, |s, cx| {
-        if get_mode {
-            s.select(col.to_string(), index_str.to_string());
-        } else if let Some(row) = raw.get(raw_ix) {
-            s.detail = Some(row.clone());
-        }
+        s.select(col.to_string(), index_str.to_string());
         // Immediate redraw of the selection (the 50ms pump would catch up,
         // but the click should show without a beat).
         cx.notify();
@@ -374,8 +491,7 @@ impl LivePanel {
                     sidebar = sidebar.child(pills(&collections, active.as_deref(), &self.state));
                 }
                 sidebar = sidebar.child(self.filter_row(window, cx));
-                sidebar =
-                    sidebar.child(rows(id, d, mono, self.state.clone(), self.bus.clone()));
+                sidebar = sidebar.child(rows(id, d, mono, self.state.clone(), self.bus.clone()));
             }
             // Active but not fetched yet: egui's early-return header branch
             // (id as the title, connection status as the badge).
@@ -590,8 +706,8 @@ fn rows(
     bus: Entity<LiveBus>,
 ) -> AnyElement {
     let get_mode = d.get_mode;
+    let tree = d.tree;
     let models = Arc::new(d.models);
-    let raw = Arc::new(d.raw);
     let col = id.to_string();
 
     uniform_list("live-rows", models.len().max(1), move |range, _, cx| {
@@ -609,9 +725,8 @@ fn rows(
                         ix,
                         m,
                         selected,
-                        get_mode,
+                        tree,
                         &col,
-                        &raw,
                         &state,
                         &bus,
                         mono.clone(),
@@ -629,9 +744,12 @@ fn rows(
     .into_any_element()
 }
 
-/// Entity list row: one line — a 16px prefab icon slot, the display name
-/// (flex, ellipsis), and a right-aligned muted monospace "x y z" when the
-/// entity has a position (egui `entity_row`). Selected rows invert to the
+/// Entity list row: one line — in tree mode a 12px ▸/▾ slot (the chevron
+/// toggles the children; leaves keep an empty spacer so names line up),
+/// then the 16px prefab icon, the display name (flex, ellipsis), and a
+/// right-aligned muted monospace "x y z" when the entity has a position
+/// (egui `entity_row`). Tree depth only shifts the left padding — the
+/// `uniform_list` slot itself stays flat. Selected rows invert to the
 /// accent background; missing icon/prefab degrades to a plain name row
 /// (egui `sidebar_row`).
 #[allow(clippy::too_many_arguments)]
@@ -639,9 +757,8 @@ fn entity_row(
     ix: usize,
     m: &RowModel,
     selected: bool,
-    get_mode: bool,
+    tree: bool,
     col: &str,
-    raw: &Arc<Vec<Value>>,
     state: &Entity<StudioState>,
     bus: &Entity<LiveBus>,
     mono: SharedString,
@@ -658,11 +775,52 @@ fn entity_row(
         .flex()
         .items_center()
         .gap_1p5()
-        .px_2()
+        .pl(px(ROW_PAD + m.depth as f32 * INDENT_STEP))
+        .pr(px(ROW_PAD))
         .h(px(ROW_PLAIN))
         .rounded(px(2.))
         .when(selected, |d| d.bg(theme::ACCENT))
         .when(!selected, |d| d.hover(|s| s.bg(theme::HOVER)));
+
+    // Tree slot: a fixed 12px cell — either the ▸/▾ chevron (clickable,
+    // toggles the entity's children) or an empty spacer so leaves line up
+    // with their branched siblings. Flat/legacy rows render neither.
+    if tree && m.has_children {
+        let glyph = if m.expanded {
+            fa::CHEVRON_DOWN
+        } else {
+            CHEVRON_RIGHT
+        };
+        let (chevron_color, hover) = if selected {
+            (theme::ACCENT_TEXT, false)
+        } else {
+            (theme::MUTED, true)
+        };
+        let mut chevron = div()
+            .id(("live-chevron", ix))
+            .flex()
+            .w(px(ARROW_W))
+            .items_center()
+            .justify_center()
+            .text_color(chevron_color)
+            .child(fa::sized(glyph, px(9.)));
+        if hover {
+            chevron = chevron.hover(|s| s.text_color(theme::TEXT));
+        }
+        chevron = chevron.on_click({
+            let state = state.clone();
+            let id: u64 = m.index_str.parse().unwrap_or(0);
+            move |_, _, cx| {
+                state.update(cx, |s, cx| {
+                    s.toggle_expand(id);
+                    cx.notify();
+                });
+            }
+        });
+        row = row.child(chevron);
+    } else if tree {
+        row = row.child(div().w(px(ARROW_W)));
+    }
 
     if let Some(classname) = &m.classname {
         row = row.child(
@@ -689,6 +847,7 @@ fn entity_row(
     );
 
     if let Some(p) = m.position {
+
         row = row.child(
             div()
                 .font_family(mono)
@@ -706,70 +865,24 @@ fn entity_row(
         let bus = bus.clone();
         let col = col.to_string();
         let index_str = m.index_str.clone();
-        let raw = raw.clone();
-        let raw_ix = m.raw_ix;
-        move |_, _, cx| select_row(&state, &bus, get_mode, &col, &index_str, &raw, raw_ix, cx)
+        move |_, _, cx| select_row(&state, &bus, &col, &index_str, cx)
     });
     row.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::time::Instant;
-
     use serde_json::json;
 
-    use deerpunk_studio::ansi::Stream;
-    use deerpunk_studio::config::StudioConfig;
-    use deerpunk_studio::mcp::McpManager;
-    use deerpunk_studio::net::{ConnState, NetClient};
-    use deerpunk_studio::profiles::Profiles;
     use deerpunk_studio::protocol::{CollectionDescriptor, CollectionGroup, CollectionMode};
-    use deerpunk_studio::runner::{RunState, Runner};
 
     use super::{collection_glyph, name_or_first, prefab_glyph, snapshot};
-    use crate::state::StudioState;
+    use crate::state::{EntityRow, StudioState, bare_test_state, seed_entity_rows};
 
     /// A bare `StudioState` without the `new()` side effects (config load,
     /// project open, inspector auto-connect).
     fn test_state() -> StudioState {
-        StudioState {
-            cfg: StudioConfig::default(),
-            project: None,
-            gameinfo: None,
-            scan: None,
-            scan_rx: None,
-            error: None,
-            net: NetClient::new(),
-            conn_state: ConnState::Disconnected,
-            want_connected: false,
-            reconnect_at: None,
-            host: "127.0.0.1".into(),
-            port: "9000".into(),
-            refresh_ms: 250,
-            last_refresh: Instant::now(),
-            next_rpc_id: 1,
-            pending: HashMap::new(),
-            collections: Vec::new(),
-            lists: HashMap::new(),
-            last_fetch: HashMap::new(),
-            prefab_map: HashMap::new(),
-            selection: None,
-            detail: None,
-            inspector_built: false,
-            profiles: Profiles::default(),
-            active_profile: "dev".into(),
-            scenarios: Vec::new(),
-            active_scenario: "default".into(),
-            runner: Runner::new(),
-            run_state: RunState::Idle,
-            steps: Vec::new(),
-            console: Stream::new(5000),
-            input: String::new(),
-            mcp: McpManager::new(9100),
-            active_collection: None,
-        }
+        bare_test_state()
     }
 
     fn entities_descriptor() -> CollectionDescriptor {
@@ -783,47 +896,87 @@ mod tests {
         }
     }
 
-    /// Rows resolve the display name through the prefab map (prefabId →
-    /// classname), keep the position and the `index` click index, and the
-    /// filter matches over `{first} {name} {display}` — egui parity.
+    fn row(id: u64, name: &str, parent: Option<u64>, classname: &str) -> EntityRow {
+        EntityRow {
+            id,
+            name: name.into(),
+            parent,
+            pos: [0.; 3],
+            classname: Some(classname.into()),
+        }
+    }
+
+    /// The empty-filter view is the depth-first tree: collapsed parents hide
+    /// their children, an expanded parent splices them right after it at
+    /// depth+1; the non-empty filter flattens over `{name} {classname}`.
     #[test]
-    fn snapshot_resolves_classname_filter_and_index() {
+    fn snapshot_builds_tree_and_filter_flattens() {
         let mut state = test_state();
         state.collections = vec![entities_descriptor()];
-        state.prefab_map = HashMap::from([(1u32, "player".to_string())]);
-        state.lists.insert(
-            "serverentities".into(),
-            json!({
-                "time": 0,
-                "count": 2,
-                "rows": [
-                    {"index": 1, "name": "", "prefabId": 1, "position": [1.5, 0.0, -3.25]},
-                    {"index": 2, "name": "misc ent"}
-                ]
-            }),
+        seed_entity_rows(
+            &mut state,
+            "serverentities",
+            vec![
+                row(1, "player", None, "player"),
+                row(2, "child", Some(1), "item_drop"),
+                row(3, "misc ent", None, ""),
+            ],
         );
 
-        let all = snapshot(&state, "serverentities", "").expect("cached list");
-        assert_eq!(all.total, 2);
-        assert_eq!(all.models.len(), 2);
-        assert_eq!(all.models[0].display_name, "player");
-        assert_eq!(all.models[0].classname.as_deref(), Some("player"));
-        assert_eq!(all.models[0].position, Some([1.5, 0.0, -3.25]));
-        assert_eq!(all.models[0].index_str, "1");
-        assert_eq!(all.models[1].display_name, "misc ent");
-        assert_eq!(all.models[1].classname, None);
-        assert_eq!(all.models[1].position, None);
+        // Collapsed by default: the child is hidden, roots in row order.
+        let tree = snapshot(&state, "serverentities", "").expect("tree");
+        assert_eq!(tree.tree, true);
+        assert_eq!(tree.total, 3);
+        let ids: Vec<&str> = tree.models.iter().map(|m| m.display_name.as_str()).collect();
+        assert_eq!(ids, vec!["player", "misc ent"]);
+        assert_eq!(tree.models[0].index_str, "1");
+        assert!(tree.models[0].has_children);
+        assert!(!tree.models[0].expanded);
+        assert_eq!(tree.models[0].depth, 0);
 
-        // Filter hits the classname display name but not the bare name.
-        let by_class = snapshot(&state, "serverentities", "PLAY").expect("filter result");
-        assert_eq!(by_class.models.len(), 1);
-        assert_eq!(by_class.models[0].display_name, "player");
+        // Expanding the root splices its child right after it, depth+1.
+        state.toggle_expand(1);
+        let tree = snapshot(&state, "serverentities", "").expect("tree");
+        let depths: Vec<usize> = tree.models.iter().map(|m| m.depth).collect();
+        assert_eq!(
+            tree.models
+                .iter()
+                .map(|m| m.display_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["player", "child", "misc ent"]
+        );
+        assert_eq!(depths, vec![0, 1, 0]);
+        assert!(tree.models[0].expanded);
+        assert!(!tree.models[1].has_children);
+
+        // Non-empty filter: the flat view — no arrows, no indent.
+        let flat = snapshot(&state, "serverentities", "PLAY").expect("filter result");
+        assert_eq!(flat.models.len(), 1);
+        assert_eq!(flat.models[0].display_name, "player");
+        assert!(!flat.models[0].has_children);
+        assert_eq!(flat.models[0].depth, 0);
         assert!(
             snapshot(&state, "serverentities", "zzz")
                 .expect("filter result")
                 .models
                 .is_empty()
         );
+    }
+
+    /// Classname resolution rides on the seeded rows (the prefab map is
+    /// re-resolved by the state layer); position renders only when non-zero.
+    #[test]
+    fn snapshot_resolves_classname_and_position() {
+        let mut state = test_state();
+        state.collections = vec![entities_descriptor()];
+        let mut positioned = row(7, "shooter", None, "player");
+        positioned.pos = [1.5, 0.0, -3.25];
+        seed_entity_rows(&mut state, "serverentities", vec![positioned]);
+
+        let snap = snapshot(&state, "serverentities", "").expect("tree");
+        assert_eq!(snap.models[0].classname.as_deref(), Some("player"));
+        assert_eq!(snap.models[0].position, Some([1.5, 0.0, -3.25]));
+        assert_eq!(snap.models[0].index_str, "7");
     }
 
     /// Legacy `prefab` strings and custom `id_field`s resolve like egui:
@@ -856,12 +1009,21 @@ mod tests {
         assert_eq!(m.index_str, "cam_shake");
     }
 
-    /// No cached list → `None` (the header-only branch).
+    /// No cached list → `None` (the header-only branch). Entity
+    /// collections render the empty tree instead (the first fetch is
+    /// imminent), so this only holds for the legacy path.
     #[test]
     fn snapshot_without_cached_list_is_none() {
         let mut state = test_state();
-        state.collections = vec![entities_descriptor()];
-        assert!(snapshot(&state, "serverentities", "").is_none());
+        state.collections = vec![CollectionDescriptor {
+            id: "methoddb".into(),
+            label: "Methods".into(),
+            group: CollectionGroup::Definitions,
+            modes: vec![CollectionMode::List],
+            id_field: "name".into(),
+            nested_in: None,
+        }];
+        assert!(snapshot(&state, "methoddb", "").is_none());
     }
 
     /// Glyph tables keep the egui mapping (Phosphor → FA6 solid).

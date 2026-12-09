@@ -19,6 +19,15 @@ use crate::theme;
 /// Placeholder text density (the live sidebar's old placeholder size).
 const NAME_SIZE: f32 = 12.5;
 
+/// Raw `{col}.get` payload of the current selection, from the state's
+/// `(col, id, rev)` detail cache — `None` while nothing (or no fresh
+/// detail) is selected.
+fn selected_detail_raw(state: &StudioState) -> Option<&serde_json::Value> {
+    let sel = state.selection.as_ref()?;
+    let id = sel.index_str.parse().ok()?;
+    state.detail(&sel.col, id).map(|d| &d.raw)
+}
+
 pub struct InspectorPanel {
     focus_handle: FocusHandle,
     state: Entity<StudioState>,
@@ -36,7 +45,7 @@ impl InspectorPanel {
         cx.observe(&state, |this, state, cx| {
             // The pump notifies on every tick; re-render only when the
             // selection snapshot actually changed.
-            let changed = this.shown.as_ref() != state.read(cx).detail.as_ref();
+            let changed = this.shown.as_ref() != selected_detail_raw(&state.read(cx));
             if changed {
                 cx.notify();
             }
@@ -51,11 +60,13 @@ impl InspectorPanel {
     }
 
     /// The memoized detail view for the current selection, rebuilt whenever
-    /// `state.detail` differs from the one it was built from. `None` while
-    /// nothing is selected (the caller renders the placeholder).
+    /// the selected entity's cached detail (`(col, id, rev)` keyed) differs
+    /// from the one it was built from. `None` while nothing is selected
+    /// (the caller renders the placeholder).
     fn ensure_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyView> {
-        if self.shown.as_ref() != self.state.read(cx).detail.as_ref() {
-            self.shown = self.state.read(cx).detail.clone();
+        let raw = selected_detail_raw(&self.state.read(cx));
+        if self.shown.as_ref() != raw {
+            self.shown = raw.cloned();
             self.view = None;
         }
         if self.view.is_none() {

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deerpunk_engine_common::ui_draw::{UiDraw, UiFrame, UiTextureUpload, UiVertex};
-use deerpunk_ui::{DataModelValue, UiDirAssets, UiDocument, UiRuntime, drain_commands};
+use deerpunk_ui::{
+    DataModelOp, DataModelOpValue, DataModelValue, UiDirAssets, UiDocument, UiRuntime,
+    drain_commands,
+};
 
 const USAGE: &str = "\
 usage: deerpunk-studio shot <file.rml> [options]
@@ -49,7 +52,10 @@ pub fn run(args: &[String]) -> i32 {
     // `ctx:OpenDataModel` — the registration `data_model_set` writes to.
     let runtime = UiRuntime::new(Box::new(UiDirAssets::new(base.clone())), opts.size, "main");
     if !runtime.is_ready() {
-        eprintln!("shot: no usable fonts under {} — need fonts/*.ttf", base.display());
+        eprintln!(
+            "shot: no usable fonts under {} — need fonts/*.ttf",
+            base.display()
+        );
         return 1;
     }
     let Some(doc) = runtime.load_document(&rel) else {
@@ -99,7 +105,10 @@ pub fn run(args: &[String]) -> i32 {
         opts.size
     };
     let png = raster(&shot, w, h);
-    if let Err(e) = image::RgbaImage::from_raw(w, h, png).unwrap().save(&opts.out) {
+    if let Err(e) = image::RgbaImage::from_raw(w, h, png)
+        .unwrap()
+        .save(&opts.out)
+    {
         eprintln!("shot: cannot write {}: {e}", opts.out.display());
         return 1;
     }
@@ -128,18 +137,31 @@ struct ShotOpts {
 
 /// Read a flat TOML state file and inject it into `doc`'s data model
 /// (shared by the `shot` and `tree` commands). Returns the number of applied
-/// fields; rejected fields warn on stderr and are skipped.
+/// Fields; rejected fields warn on stderr and are skipped.
 pub(crate) fn inject_state_file(doc: &UiDocument, path: &Path) -> Result<usize, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let table: toml::Table = toml::from_str(&text)
-        .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    let mut fields = Vec::new();
+    flatten_toml("", &toml::Value::Table(table), &mut fields);
     let mut applied = 0usize;
-    for (field, value) in toml_to_state(&table) {
-        if doc.data_model_set(&field, value) {
-            applied += 1;
-        } else {
-            eprintln!("warning: data model rejected field {field:?}");
+    for (field, value) in fields {
+        let op_value = match &value {
+            DataModelValue::Bool(b) => DataModelOpValue::Bool(*b),
+            DataModelValue::Number(n) => DataModelOpValue::Number(*n),
+            DataModelValue::String(s) => DataModelOpValue::String(s.clone()),
+        };
+        // One op per call: `data_model_apply` resolves dotted paths with
+        // 1-based digit segments (Lua array indices) — the only writer that
+        // can address nested fields and array elements; `data_model_set`
+        // would store the whole dotted string as a single literal key.
+        match doc.data_model_apply(&[DataModelOp {
+            path: field.clone(),
+            value: op_value,
+        }]) {
+            Ok(()) => applied += 1,
+            Err(e) => eprintln!("warning: data model rejected field {field:?} ({e:?})"),
         }
     }
     Ok(applied)
@@ -184,10 +206,19 @@ fn parse_args(argv: &[String]) -> Result<ShotOpts, String> {
     }
     let rml = rml.ok_or("missing <file.rml>")?;
     let out = out.unwrap_or_else(|| {
-        let stem = rml.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+        let stem = rml
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty());
         PathBuf::from(format!("{}.png", stem.unwrap_or("shot")))
     });
-    Ok(ShotOpts { rml, state, out, size, frames })
+    Ok(ShotOpts {
+        rml,
+        state,
+        out,
+        size,
+        frames,
+    })
 }
 
 /// Value of the flag at `i`; advances `i` past it.
@@ -221,22 +252,36 @@ fn parse_frames(s: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("invalid --frames {s:?} — want a positive count"))
 }
 
-/// Flatten a state table into `(field, value)` pairs: bools, numbers and
-/// strings map to their [`DataModelValue`]; nested tables/arrays are skipped
-/// (data models are flat).
-fn toml_to_state(map: &toml::Table) -> Vec<(String, DataModelValue)> {
-    map.iter()
-        .filter_map(|(field, value)| {
-            let value = match value {
-                toml::Value::Boolean(b) => DataModelValue::Bool(*b),
-                toml::Value::Integer(i) => DataModelValue::Number(*i as f64),
-                toml::Value::Float(f) => DataModelValue::Number(*f),
-                toml::Value::String(s) => DataModelValue::String(s.clone()),
-                _ => return None,
-            };
-            Some((field.clone(), value))
-        })
-        .collect()
+/// Flatten a state table into dotted `(path, value)` pairs: nested tables
+/// become path segments, arrays become 1-based digit segments (the engine's
+/// Lua array-index convention), scalars become leaf values.
+fn flatten_toml(prefix: &str, value: &toml::Value, out: &mut Vec<(String, DataModelValue)>) {
+    let seg_path = |seg: &str| {
+        if prefix.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{prefix}.{seg}")
+        }
+    };
+    match value {
+        toml::Value::Table(map) => {
+            for (key, child) in map {
+                flatten_toml(&seg_path(key), child, out);
+            }
+        }
+        toml::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                flatten_toml(&seg_path(&(i + 1).to_string()), child, out);
+            }
+        }
+        toml::Value::Boolean(b) => out.push((prefix.to_string(), DataModelValue::Bool(*b))),
+        toml::Value::Integer(i) => {
+            out.push((prefix.to_string(), DataModelValue::Number(*i as f64)))
+        }
+        toml::Value::Float(f) => out.push((prefix.to_string(), DataModelValue::Number(*f))),
+        toml::Value::String(s) => out.push((prefix.to_string(), DataModelValue::String(s.clone()))),
+        toml::Value::Datetime(_) => {}
+    }
 }
 
 // ------------------------------------------------------------------ raster
@@ -304,7 +349,11 @@ fn paint(state: &ShotState, w: u32, h: u32, px: &mut dyn FnMut(usize, [u8; 4])) 
         };
         let (verts, indices) = mesh;
         for idx in indices.chunks_exact(3) {
-            let tri = [verts[idx[0] as usize], verts[idx[1] as usize], verts[idx[2] as usize]];
+            let tri = [
+                verts[idx[0] as usize],
+                verts[idx[1] as usize],
+                verts[idx[2] as usize],
+            ];
             raster_tri(&tri, draw.translation, tex, clip, w, px);
         }
     }
@@ -399,7 +448,12 @@ fn raster_tri(
             let ty = ((v.clamp(0.0, 1.0) * th as f32) as usize).min(th - 1);
             let o = (ty * tw + tx) * 4;
             let texel = if o + 3 < tex.rgba.len() {
-                [tex.rgba[o], tex.rgba[o + 1], tex.rgba[o + 2], tex.rgba[o + 3]]
+                [
+                    tex.rgba[o],
+                    tex.rgba[o + 1],
+                    tex.rgba[o + 2],
+                    tex.rgba[o + 3],
+                ]
             } else {
                 [0, 0, 0, 0] // short upload reads transparent, like the preview
             };
@@ -425,7 +479,11 @@ mod tests {
     }
 
     fn vert(pos: [f32; 2], color: [u8; 4]) -> UiVertex {
-        UiVertex { pos, uv: [0.0, 0.0], color }
+        UiVertex {
+            pos,
+            uv: [0.0, 0.0],
+            color,
+        }
     }
 
     /// Two triangles over a square quad `(0,0)–(4,4)` sharing the diagonal.
@@ -546,17 +604,37 @@ mod tests {
     }
 
     #[test]
-    fn toml_to_state_maps_scalars() {
-        let table: toml::Table = toml::from_str(
-            "flag = true\nwidth = 173\nscale = 0.5\nname = \"hi\"\n[nested]\nx = 1",
-        )
-        .unwrap();
-        let fields = toml_to_state(&table);
-        assert_eq!(fields.len(), 4, "nested tables are skipped: {fields:?}");
-        assert!(fields.contains(&(("flag").to_string(), DataModelValue::Bool(true))));
+    fn flatten_toml_maps_scalars_and_nested_fields() {
+        let table: toml::Table =
+            toml::from_str("flag = true\nwidth = 173\nscale = 0.5\nname = \"hi\"\n[nested]\nx = 1")
+                .unwrap();
+        let mut fields = Vec::new();
+        flatten_toml("", &toml::Value::Table(table), &mut fields);
+        assert_eq!(
+            fields.len(),
+            5,
+            "nested tables flatten to dotted paths: {fields:?}"
+        );
+        assert!(fields.contains(&("flag".to_string(), DataModelValue::Bool(true))));
         assert!(fields.contains(&("width".to_string(), DataModelValue::Number(173.0))));
         assert!(fields.contains(&("scale".to_string(), DataModelValue::Number(0.5))));
         assert!(fields.contains(&("name".to_string(), DataModelValue::String("hi".into()))));
+        assert!(fields.contains(&("nested.x".to_string(), DataModelValue::Number(1.0))));
+    }
+
+    #[test]
+    fn flatten_toml_arrays_use_one_based_indices() {
+        // Digit-only segments are the engine's Lua array-index convention, so
+        // `[[hotbar]]` items must flatten to `hotbar.1`, `hotbar.2`, ...
+        let table: toml::Table = toml::from_str(
+            "[[hotbar]]\ncount = \"64\"\ntip_title = \"Grass\"\n[[hotbar]]\ncount = \"12\"\n",
+        )
+        .unwrap();
+        let mut fields = Vec::new();
+        flatten_toml("", &toml::Value::Table(table), &mut fields);
+        let paths: Vec<&str> = fields.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"hotbar.1.count"), "{paths:?}");
+        assert!(paths.contains(&"hotbar.2.count"), "{paths:?}");
     }
 
     #[test]
@@ -594,7 +672,10 @@ mod tests {
         // …and over opaque white: [255, 127, 127, 255] — red adds nothing to
         // g/b, dst keeps (1 − 128/255) of its white.
         let over_white = state(
-            vec![tri_mesh(1, [255, 255, 255, 255]), tri_mesh(2, [128, 0, 0, 128])],
+            vec![
+                tri_mesh(1, [255, 255, 255, 255]),
+                tri_mesh(2, [128, 0, 0, 128]),
+            ],
             vec![tex(1, 1, 1, white)],
             vec![draw(1, 1, None), draw(2, 1, None)],
             [1, 1],

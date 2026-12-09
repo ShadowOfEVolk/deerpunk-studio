@@ -44,9 +44,16 @@ pub fn run(args: &[String]) -> i32 {
 
     // Same headless runtime contract as `shot` (widgetshot.rs): RmlUi is
     // process-global, one runtime, context named "main" for widget Lua.
-    let runtime = UiRuntime::new(Box::new(UiDirAssets::new(base.clone())), (1280, 720), "main");
+    let runtime = UiRuntime::new(
+        Box::new(UiDirAssets::new(base.clone())),
+        (1280, 720),
+        "main",
+    );
     if !runtime.is_ready() {
-        eprintln!("tree: no usable fonts under {} — need fonts/*.ttf", base.display());
+        eprintln!(
+            "tree: no usable fonts under {} — need fonts/*.ttf",
+            base.display()
+        );
         return 1;
     }
     let Some(doc) = runtime.load_document(&rel) else {
@@ -70,7 +77,11 @@ pub fn run(args: &[String]) -> i32 {
     // and dropped.
     let mut misses = 0u32;
     for _ in 0..30 {
-        misses = if runtime.frame().is_some() { 0 } else { misses + 1 };
+        misses = if runtime.frame().is_some() {
+            0
+        } else {
+            misses + 1
+        };
         if misses >= 3 {
             break;
         }

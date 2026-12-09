@@ -247,8 +247,14 @@ mod windows_impl {
             let out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
             // stdout and stderr are distinct pipe types — one reader thread each.
             for stream in [
-                child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-                child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+                child
+                    .stdout
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn Read + Send>),
+                child
+                    .stderr
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn Read + Send>),
             ] {
                 let Some(mut stream) = stream else { continue };
                 let sink = out.clone();

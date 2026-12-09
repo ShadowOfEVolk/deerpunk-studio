@@ -281,7 +281,8 @@ mod tests {
     #[test]
     fn mustache_whitespace_and_unclosed_are_tolerated() {
         // `{{ flag }}` trims to `flag`; an unclosed `{{` binds nothing.
-        let m = model(r#"<rml><body><p data-visible="{{ flag }}">{{ open }} {{ }}</p></body></rml>"#);
+        let m =
+            model(r#"<rml><body><p data-visible="{{ flag }}">{{ open }} {{ }}</p></body></rml>"#);
         assert_eq!(
             m.outputs,
             vec![

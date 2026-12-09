@@ -16,5 +16,6 @@ pub mod project;
 pub mod protocol;
 pub mod pty;
 pub mod runner;
+pub mod scenarios;
 pub mod widgetshot;
 pub mod widgettree;

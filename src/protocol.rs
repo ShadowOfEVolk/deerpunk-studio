@@ -37,6 +37,19 @@ pub struct CollectionDescriptor {
     pub nested_in: Option<String>,
 }
 
+/// Feature flags advertised in the `inspector.initialize` handshake. Absent
+/// keys (older hosts) mean the feature is off.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    #[serde(default)]
+    pub component_fields: bool,
+    #[serde(default)]
+    pub events_stream: bool,
+    #[serde(default)]
+    pub deltas: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
@@ -46,6 +59,8 @@ pub struct InitializeResult {
     pub server_version: Option<String>,
     #[serde(default)]
     pub collections: Vec<CollectionDescriptor>,
+    #[serde(default)]
+    pub capabilities: Capabilities,
 }
 
 /// Optional component icon, registered by the server host per component
@@ -119,6 +134,11 @@ pub struct EntityGetResult {
     pub prefab_id: Option<u32>,
     #[serde(default)]
     pub components: Vec<ComponentSnapshot>,
+    /// Entity revision: bumps on any component change of this entity. The
+    /// studio caches detail snapshots keyed by `(id, rev)`; a mismatch
+    /// triggers a lazy re-fetch. Older hosts omit it (rev 0 — never cached).
+    #[serde(default)]
+    pub rev: u64,
 }
 
 /// Row of the `prefabs` collection (the prefabMap): `{"id": u32,
@@ -171,6 +191,91 @@ pub fn row_position(row: &Value) -> Option<[f32; 3]> {
         out[i] = v.as_f64()? as f32;
     }
     Some(out)
+}
+
+/// Entity id of a list row: the new contract sends `id`; legacy hosts send
+/// `index`. Support both on receive.
+pub fn row_id(row: &Value) -> Option<u64> {
+    row.get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| row.get("index").and_then(Value::as_u64))
+}
+
+/// Optional `parent` key on a list row: the native ChildOf target id, or
+/// null for a root (absent key also means root).
+pub fn row_parent(row: &Value) -> Option<u64> {
+    row.get("parent").and_then(Value::as_u64)
+}
+
+/// Per-entity revision of a list row (`rev`); legacy hosts omit it (0).
+pub fn row_rev(row: &Value) -> u64 {
+    row.get("rev").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Display name of a list row (`name`). The server already resolves
+/// EntityName → native flecs name → `0x{id:x}`; a missing key falls back to
+/// the same `0x{id:x}` rendering here.
+pub fn row_name(row: &Value) -> Option<String> {
+    match row.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ => row_id(row).map(|id| format!("0x{id:x}")),
+    }
+}
+
+/// Parsed `{col}.list` reply under the delta contract.
+///
+/// Full: `{"revision": R, "full": true, "entities": [row…]}`. Delta (since >
+/// 0 accepted): `{"revision": R, "full": false, "added": [row…],
+/// "updated": [row…], "removed": [id…]}`. Legacy replies (no `full` key)
+/// degrade to a revision-0 full snapshot of whatever rows they carry, so an
+/// old engine keeps working unchanged.
+#[derive(Debug, Clone)]
+pub enum ListReply {
+    Full {
+        revision: u64,
+        rows: Vec<Value>,
+    },
+    Delta {
+        revision: u64,
+        added: Vec<Value>,
+        updated: Vec<Value>,
+        removed: Vec<u64>,
+    },
+}
+
+pub fn parse_list_reply(result: &Value) -> Option<ListReply> {
+    let revision = result.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    match result.get("full").and_then(Value::as_bool) {
+        Some(true) => Some(ListReply::Full {
+            revision,
+            rows: list_rows(result),
+        }),
+        Some(false) => {
+            let arr = |key: &str| -> Vec<Value> {
+                result
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let removed = result
+                .get("removed")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            Some(ListReply::Delta {
+                revision,
+                added: arr("added"),
+                updated: arr("updated"),
+                removed,
+            })
+        }
+        // Legacy shape: `{time, count, <key>: [rows]}` without a `full` key.
+        None => Some(ListReply::Full {
+            revision: 0,
+            rows: list_rows(result),
+        }),
+    }
 }
 
 /// Compact "x y z" rendering, rounding near-integers (`4.5 → 4`, `4.25 → 4.25`).
@@ -350,6 +455,105 @@ mod tests {
         assert_eq!(row_prefab_id(&row), Some(7));
         assert_eq!(row_prefab(&row), None);
         assert_eq!(row_prefab_id(&json!({"index": 2, "name": "x"})), None);
+    }
+
+    #[test]
+    fn delta_list_reply_parses() {
+        let delta = json!({
+            "revision": 7, "full": false,
+            "added": [{"id": 3, "name": "0x3", "parent": null, "rev": 1}],
+            "updated": [{"id": 1, "name": "player", "parent": 2, "rev": 4}],
+            "removed": [5, 9]
+        });
+        match parse_list_reply(&delta) {
+            Some(ListReply::Delta {
+                revision,
+                added,
+                updated,
+                removed,
+            }) => {
+                assert_eq!(revision, 7);
+                assert_eq!(added.len(), 1);
+                assert_eq!(updated.len(), 1);
+                assert_eq!(removed, vec![5, 9]);
+            }
+            other => panic!("expected delta, got {other:?}"),
+        }
+
+        let full = json!({
+            "revision": 8, "full": true,
+            "entities": [{"id": 1, "name": "a", "rev": 2}]
+        });
+        match parse_list_reply(&full) {
+            Some(ListReply::Full { revision, rows }) => {
+                assert_eq!(revision, 8);
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("expected full, got {other:?}"),
+        }
+    }
+
+    /// Legacy replies (no `full` key) degrade to a revision-0 full snapshot.
+    #[test]
+    fn legacy_list_reply_degrades_to_full() {
+        let legacy = json!({"time": 1.5, "count": 1, "entities": [{"index": 1, "name": "a"}]});
+        match parse_list_reply(&legacy) {
+            Some(ListReply::Full { revision, rows }) => {
+                assert_eq!(revision, 0);
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("expected full, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entity_row_id_parent_rev_name() {
+        let row = json!({"id": 9, "name": "mob", "parent": 4, "rev": 12});
+        assert_eq!(row_id(&row), Some(9));
+        assert_eq!(row_parent(&row), Some(4));
+        assert_eq!(row_rev(&row), 12);
+        assert_eq!(row_name(&row).as_deref(), Some("mob"));
+
+        let root = json!({"id": 1, "parent": null});
+        assert_eq!(row_parent(&root), None);
+        assert_eq!(row_rev(&root), 0);
+        // Missing name falls back to the 0x rendering of the id.
+        assert_eq!(row_name(&root).as_deref(), Some("0x1"));
+
+        // Legacy `index` key still resolves.
+        let legacy = json!({"index": 42, "name": "old"});
+        assert_eq!(row_id(&legacy), Some(42));
+        assert_eq!(row_name(&legacy).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn initialize_capabilities_default_false() {
+        let init: InitializeResult = serde_json::from_value(json!({
+            "proto": 1, "server": "deerpunk", "collections": []
+        }))
+        .unwrap();
+        assert!(!init.capabilities.deltas);
+        assert!(!init.capabilities.component_fields);
+
+        let init: InitializeResult = serde_json::from_value(json!({
+            "proto": 1, "server": "deerpunk", "collections": [],
+            "capabilities": {"componentFields": true, "eventsStream": false, "deltas": true}
+        }))
+        .unwrap();
+        assert!(init.capabilities.deltas);
+        assert!(init.capabilities.component_fields);
+        assert!(!init.capabilities.events_stream);
+    }
+
+    #[test]
+    fn entity_get_result_rev_optional() {
+        let get: EntityGetResult =
+            serde_json::from_value(json!({"index": 1, "name": "p", "rev": 5, "components": []}))
+                .unwrap();
+        assert_eq!(get.rev, 5);
+        let get: EntityGetResult =
+            serde_json::from_value(json!({"index": 2, "name": "q", "components": []})).unwrap();
+        assert_eq!(get.rev, 0);
     }
 
     #[test]

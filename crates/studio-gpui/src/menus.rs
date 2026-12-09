@@ -56,7 +56,10 @@ pub fn init(cx: &mut App) {
         let Some(state) = studio_state(cx) else {
             return;
         };
-        state.update(cx, |state, _| state.open_project(PathBuf::from(&action.0)));
+        state.update(cx, |state, cx| {
+            state.open_project(PathBuf::from(&action.0));
+            state.kick_scan(cx);
+        });
     });
     cx.on_action::<QuitStudio>(|_, cx| cx.quit());
     // The state entity does not exist yet when the bar is declared; capture it
@@ -135,7 +138,12 @@ fn pick_and_open(cx: &mut App) {
             return;
         };
         let path = dir.path().to_path_buf();
-        cx.update(move |cx| state.update(cx, |state, _| state.open_project(path)));
+        cx.update(move |cx| {
+            state.update(cx, |state, cx| {
+                state.open_project(path);
+                state.kick_scan(cx);
+            })
+        });
     })
     .detach();
 }

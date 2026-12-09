@@ -67,10 +67,11 @@ const DRAG_THRESHOLD: f32 = 4.0;
 
 const LOAD_FAILED: &str = "document load failed — engine log has details";
 
-/// Preview repaint cadence while a session is live: RmlUi animations and
-/// timers only tick when `frame()` is called (the egui viewer requested a
-/// repaint every frame for the same reason).
-const TICK: Duration = Duration::from_millis(33);
+/// Floor for the preview ticker's sleep: the loop paces itself by the
+/// engine's next-update contract (`UiRuntime::next_update_delay` — the same
+/// `GetNextUpdateDelay` the in-game surface uses), so an idle document gets
+/// zero wakes; the floor only guards against an overdue zero delay.
+const MIN_TICK: Duration = Duration::from_millis(16);
 
 /// One live preview session (or the sticky failure of one). `doc` is
 /// declared before `runtime` so it drops first: `UiDocument::drop` closes
@@ -120,6 +121,9 @@ pub struct RmluiPanel {
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True while a repaint-timer chain keeps the preview animating.
     ticking: bool,
+    /// Set by the frame pass: the last update produced output (animations
+    /// or timers active) — consumed by render to (re-)arm the ticker.
+    frame_live: bool,
     /// Left button currently forwarded to the runtime (edge state: press /
     /// release are each sent exactly once, like the egui viewer's
     /// memory-based edge detect).
@@ -150,6 +154,40 @@ pub struct RmluiPanel {
 }
 
 impl RmluiPanel {
+    /// Keep the preview ticking only while the document needs frames: each
+    /// iteration sleeps exactly the engine's next-update delay (animations,
+    /// timers) and notifies; when the document goes idle (`None` = no
+    /// pending update) the chain stops, and the next frame that produced
+    /// output — from input, a data-model write, a resize or a file change —
+    /// re-arms it.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let delay = this
+                    .update(cx, |this, _| match this.session.as_ref() {
+                        Some(Session::Ready { runtime, .. }) => runtime.next_update_delay(),
+                        _ => None,
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = delay else {
+                    // Idle document: stop ticking until something renders.
+                    let _ = this.update(cx, |this, _| this.ticking = false);
+                    break;
+                };
+                cx.background_executor().timer(delay.max(MIN_TICK)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn new(state: Entity<StudioState>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -160,6 +198,7 @@ impl RmluiPanel {
             pane_bounds: Rc::new(Cell::new(None)),
             canvas_bounds: Rc::new(Cell::new(None)),
             ticking: false,
+            frame_live: false,
             mouse_down: false,
             view_scale: 0.0,
             zoom: 1.0,
@@ -232,7 +271,15 @@ impl RmluiPanel {
         let Some(canvas) = self.canvas_bounds.get() else {
             return;
         };
-        let (zoom, pan) = zoom_at(canvas, self.doc_size, self.fit, self.zoom, self.pan, cursor, factor);
+        let (zoom, pan) = zoom_at(
+            canvas,
+            self.doc_size,
+            self.fit,
+            self.zoom,
+            self.pan,
+            cursor,
+            factor,
+        );
         self.zoom = zoom;
         self.pan = pan;
         cx.notify();
@@ -415,6 +462,10 @@ impl RmluiPanel {
             *image = Some(Arc::new(RenderImage::new([image::Frame::new(buf)])));
             *image_size = shown;
         }
+        // Mark whether this pass produced output: render uses it to arm the
+        // preview ticker (animations/timers keep it alive; idle documents
+        // let it die).
+        self.frame_live = fresh.is_some();
         // Console commands queued by RmlUi Lua during the update are
         // meaningless in a studio preview — drop them once per pass, like
         // the egui viewer.
@@ -618,7 +669,9 @@ impl RmluiPanel {
                 .into_any_element();
         };
         if model.is_empty() {
-            return panel.child(placeholder("no bindings in document")).into_any_element();
+            return panel
+                .child(placeholder("no bindings in document"))
+                .into_any_element();
         }
         panel
             .child(binding_section("Inputs", &model.inputs))
@@ -641,7 +694,12 @@ fn binding_section(title: &str, rows: &[datamodel::Binding]) -> Div {
                 .py_1()
                 .border_b_1()
                 .border_color(theme::BORDER)
-                .child(div().text_sm().text_color(theme::TEXT).child(b.field.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::TEXT)
+                        .child(b.field.clone()),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -679,7 +737,12 @@ fn fields_section(model: &DataModel) -> Div {
                 .py_1()
                 .border_b_1()
                 .border_color(theme::BORDER)
-                .child(div().text_sm().text_color(theme::TEXT).child(f.field.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::TEXT)
+                        .child(f.field.clone()),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -711,7 +774,12 @@ fn placeholder(text: &str) -> Div {
         .items_center()
         .justify_center()
         .p_3()
-        .child(div().text_sm().text_color(theme::TEXT_DIM).child(text.to_string()))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::TEXT_DIM)
+                .child(text.to_string()),
+        )
 }
 
 /// Parse `file` and extract its binding map; a read or parse failure comes
@@ -729,7 +797,12 @@ fn load_datamodel(file: &Path) -> Option<Result<DataModel, String>> {
 /// Displayed image rect: `shown` document pixels scaled by `k`, centered on
 /// the canvas plus the `pan` offset (offset of image center from canvas
 /// center).
-fn image_rect(canvas: Bounds<Pixels>, shown: [u32; 2], k: f32, pan: Point<Pixels>) -> Bounds<Pixels> {
+fn image_rect(
+    canvas: Bounds<Pixels>,
+    shown: [u32; 2],
+    k: f32,
+    pan: Point<Pixels>,
+) -> Bounds<Pixels> {
     let img = size(px(shown[0] as f32 * k), px(shown[1] as f32 * k));
     let img_w = f32::from(img.width);
     let img_h = f32::from(img.height);
@@ -849,7 +922,10 @@ fn paint_canvas(
                         size: size(canvas.size.width, px(1.)),
                     }
                 };
-                window.paint_quad(fill(quad, if is_major { theme::HOVER } else { theme::FAINT }));
+                window.paint_quad(fill(
+                    quad,
+                    if is_major { theme::HOVER } else { theme::FAINT },
+                ));
             }
         }
     }
@@ -894,16 +970,12 @@ impl Render for RmluiPanel {
             .get()
             .map(|b| b.size)
             .unwrap_or_else(|| size(px(MIN_SCREEN.0), px(MIN_SCREEN.1)));
-        let canvas_size = self
-            .canvas_bounds
-            .get()
-            .map(|b| b.size)
-            .unwrap_or_else(|| {
-                size(
-                    px((f32::from(pane_size.width) - PANEL_W).max(MIN_SCREEN.0)),
-                    px(f32::from(pane_size.height).max(MIN_SCREEN.1)),
-                )
-            });
+        let canvas_size = self.canvas_bounds.get().map(|b| b.size).unwrap_or_else(|| {
+            size(
+                px((f32::from(pane_size.width) - PANEL_W).max(MIN_SCREEN.0)),
+                px(f32::from(pane_size.height).max(MIN_SCREEN.1)),
+            )
+        });
         let target = screen_for(canvas_size);
 
         let mut alive = false;
@@ -967,10 +1039,7 @@ impl Render for RmluiPanel {
                         (true, Some(image)) => (status, self.canvas_element(image, shown, fit, cx)),
                         _ => {
                             self.view_scale = 0.0;
-                            (
-                                status,
-                                div().flex_1().min_w_0().into_any_element(),
-                            )
+                            (status, div().flex_1().min_w_0().into_any_element())
                         }
                     }
                 }
@@ -982,22 +1051,12 @@ impl Render for RmluiPanel {
             ""
         };
 
-        // Keep re-rendering so RmlUi animations/timers keep ticking; the
-        // chain dies on drop (weak update fails) or when nothing is live.
-        if alive && !self.ticking {
-            self.ticking = true;
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(TICK).await;
-                    let Ok(()) = this.update(cx, |this, cx| {
-                        this.ticking = false;
-                        cx.notify();
-                    }) else {
-                        break;
-                    };
-                }
-            })
-            .detach();
+        // Keep re-rendering only while the document needs frames: the
+        // ticker paces itself by the engine's next-update contract and dies
+        // when the document is idle; a rendered frame (input, data-model,
+        // resize, file change) re-arms it.
+        if std::mem::take(&mut self.frame_live) && !self.ticking {
+            self.ensure_ticker(cx);
         }
 
         let pane_bounds = self.pane_bounds.clone();
@@ -1096,8 +1155,8 @@ mod tests {
     // NOT `use super::*`: the `gpui_kit::*` glob in the parent re-exports a
     // `test` proc-macro that shadows the builtin `#[test]` attribute (same
     // as viewers.rs's tests).
-    use super::{image_rect, load_datamodel, zoom_at, MAX_ZOOM, MIN_ZOOM};
-    use gpui_kit::{point, px, size, Bounds, Pixels, Point};
+    use super::{MAX_ZOOM, MIN_ZOOM, image_rect, load_datamodel, zoom_at};
+    use gpui_kit::{Bounds, Pixels, Point, point, px, size};
     use std::path::PathBuf;
 
     fn canvas() -> Bounds<Pixels> {
@@ -1175,15 +1234,47 @@ mod tests {
         let doc = doc();
 
         // Clamp on both ends, anchored anywhere.
-        let (zoom_hi, _) = zoom_at(c, doc, fit(), 4.0, Point::default(), point(px(1.), px(1.)), 1e9);
+        let (zoom_hi, _) = zoom_at(
+            c,
+            doc,
+            fit(),
+            4.0,
+            Point::default(),
+            point(px(1.), px(1.)),
+            1e9,
+        );
         assert!((zoom_hi - MAX_ZOOM).abs() < 1e-4);
-        let (zoom_lo, _) = zoom_at(c, doc, fit(), 1.0, Point::default(), point(px(1.), px(1.)), 1e-9);
+        let (zoom_lo, _) = zoom_at(
+            c,
+            doc,
+            fit(),
+            1.0,
+            Point::default(),
+            point(px(1.), px(1.)),
+            1e-9,
+        );
         assert!((zoom_lo - MIN_ZOOM).abs() < 1e-4);
 
         // No canvas metrics yet → view unchanged; neutral factor → unchanged.
-        let (z, p) = zoom_at(c, doc, 0.0, 2.0, point(px(5.), px(5.)), point(px(9.), px(9.)), 2.0);
+        let (z, p) = zoom_at(
+            c,
+            doc,
+            0.0,
+            2.0,
+            point(px(5.), px(5.)),
+            point(px(9.), px(9.)),
+            2.0,
+        );
         assert_eq!((z, f32::from(p.x), f32::from(p.y)), (2.0, 5.0, 5.0));
-        let (z, p) = zoom_at(c, doc, fit(), 1.5, point(px(5.), px(5.)), point(px(9.), px(9.)), 1.0);
+        let (z, p) = zoom_at(
+            c,
+            doc,
+            fit(),
+            1.5,
+            point(px(5.), px(5.)),
+            point(px(9.), px(9.)),
+            1.0,
+        );
         assert_eq!((z, f32::from(p.x), f32::from(p.y)), (1.5, 5.0, 5.0));
     }
 
@@ -1197,7 +1288,10 @@ mod tests {
             .expect("fixture readable")
             .expect("fixture parses");
         assert!(
-            model.inputs.iter().any(|b| b.detail == "click" && b.field == "on_play"),
+            model
+                .inputs
+                .iter()
+                .any(|b| b.detail == "click" && b.field == "on_play"),
             "data-event-click classified as input: {:?}",
             model.inputs
         );
@@ -1218,7 +1312,10 @@ mod tests {
             model.outputs
         );
         assert!(
-            model.outputs.iter().any(|b| b.field == "count" && b.detail == "text"),
+            model
+                .outputs
+                .iter()
+                .any(|b| b.field == "count" && b.detail == "text"),
             "{{field}} text classified as output: {:?}",
             model.outputs
         );

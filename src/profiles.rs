@@ -107,6 +107,31 @@ impl Profiles {
         }
     }
 
+    /// Write the full profile map back to `.deerpunk/profiles.toml` in the
+    /// exact shape `load` parses. Ids are sorted for deterministic output;
+    /// creates the `.deerpunk` dir if missing.
+    pub fn save(&self, project_root: &Path) -> std::io::Result<()> {
+        let dir = project_root.join(".deerpunk");
+        std::fs::create_dir_all(&dir)?;
+        let mut table = BTreeMap::new();
+        for (id, profile) in &self.map {
+            table.insert(
+                id.as_str(),
+                RunProfileToml {
+                    label: profile.label.as_str(),
+                    engine_profile: profile.engine_profile.as_str(),
+                    game_profile: profile.game_profile.as_str(),
+                    engine_features: &profile.engine_features,
+                    game_features: &profile.game_features,
+                    env: &profile.env,
+                },
+            );
+        }
+        let text = toml::to_string_pretty(&ProfilesToml { profile: table })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(dir.join("profiles.toml"), text)
+    }
+
     pub fn get(&self, id: &str) -> Option<&RunProfile> {
         self.map.get(id)
     }
@@ -121,6 +146,21 @@ impl Default for Profiles {
     fn default() -> Self {
         Self::default_profiles()
     }
+}
+
+#[derive(serde::Serialize)]
+struct RunProfileToml<'a> {
+    label: &'a str,
+    engine_profile: &'a str,
+    game_profile: &'a str,
+    engine_features: &'a [String],
+    game_features: &'a [String],
+    env: &'a BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize)]
+struct ProfilesToml<'a> {
+    profile: BTreeMap<&'a str, RunProfileToml<'a>>,
 }
 
 fn strings(value: Option<&toml::Value>) -> Vec<String> {
@@ -181,5 +221,54 @@ mod tests {
         let dir = write_root("empty", Some("[other]\nx = 1\n"));
         let profiles = Profiles::load(&dir);
         assert_eq!(profiles.order, vec!["dev"]);
+    }
+
+    #[test]
+    fn save_load_roundtrip_sorted_ids() {
+        let dir = write_root("save", None);
+        let mut profiles = Profiles::load(&dir);
+        profiles.order = vec!["zeta".into(), "dev".into()];
+        profiles.map.insert(
+            "zeta".into(),
+            RunProfile {
+                label: "Zeta".into(),
+                engine_profile: "release".into(),
+                game_profile: "release".into(),
+                engine_features: vec!["full-kira".into()],
+                game_features: Vec::new(),
+                env: BTreeMap::from([("TRACY".into(), "1".into())]),
+            },
+        );
+        profiles.save(&dir).unwrap();
+
+        let text =
+            std::fs::read_to_string(dir.join(".deerpunk/profiles.toml")).unwrap();
+        assert!(text.contains("[profile.dev]"));
+        assert!(text.contains("[profile.zeta]"));
+        // Sorted ids: dev must precede zeta in the file.
+        assert!(text.find("[profile.dev]").unwrap() < text.find("[profile.zeta]").unwrap());
+
+        let loaded = Profiles::load(&dir);
+        let ids: Vec<&str> = loaded.order.iter().map(String::as_str).collect();
+        assert_eq!(ids, vec!["dev", "zeta"]);
+        let zeta = loaded.get("zeta").unwrap();
+        assert_eq!(zeta.label, "Zeta");
+        assert_eq!(zeta.engine_profile, "release");
+        assert_eq!(zeta.game_profile, "release");
+        assert_eq!(zeta.engine_features, vec!["full-kira".to_string()]);
+        assert!(zeta.game_features.is_empty());
+        assert_eq!(zeta.env.get("TRACY").map(String::as_str), Some("1"));
+        let dev = loaded.get("dev").unwrap();
+        assert!(dev.engine_features.contains(&"puffin".into()));
+    }
+
+    #[test]
+    fn save_creates_missing_deerpunk_dir() {
+        let dir = std::env::temp_dir().join("studio_profiles_newdir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Profiles::default_profiles().save(&dir).unwrap();
+        let loaded = Profiles::load(&dir);
+        assert_eq!(loaded.order, vec!["dev"]);
     }
 }

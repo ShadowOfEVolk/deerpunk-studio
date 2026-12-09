@@ -390,9 +390,10 @@ impl Render for TopBar {
 }
 
 /// Dropdown body for the launch chevron, two sections: the run profiles and
-/// the launch scenarios, each row checked when active. Selecting a row
-/// stores the id in `StudioState::active_profile` / `active_scenario` (the
-/// mega-button label reads both) and dismisses the popover.
+/// the launch scenarios, each row checked when active. Selecting a row goes
+/// through `StudioState::select_profile` / `select_scenario` (the
+/// mega-button label reads both; the choice is persisted for the project)
+/// and dismisses the popover.
 fn launch_menu(
     state: &Entity<StudioState>,
     _popover: &mut PopoverState,
@@ -417,7 +418,7 @@ fn launch_menu(
                 format!("profile-{id}"),
                 label,
                 checked,
-                move |state, _| state.active_profile = id.clone(),
+                move |state, _| state.select_profile(id.clone()),
             ))
         })
         .collect();
@@ -434,7 +435,7 @@ fn launch_menu(
                 format!("scenario-{}", scenario.id),
                 scenario.label.clone(),
                 checked,
-                move |state, _| state.active_scenario = id.clone(),
+                move |state, _| state.select_scenario(id.clone()),
             )
         })
         .collect();

@@ -170,9 +170,8 @@ mod tests {
     /// everything FA Free ships), std-only.
     fn covered_codepoints() -> std::collections::BTreeSet<u32> {
         let data = FA_SOLID;
-        let be16 = |off: usize| -> usize {
-            u16::from_be_bytes([data[off], data[off + 1]]) as usize
-        };
+        let be16 =
+            |off: usize| -> usize { u16::from_be_bytes([data[off], data[off + 1]]) as usize };
         let be32 = |off: usize| -> u32 {
             u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
         };

@@ -13,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
+use std::time::Duration;
 
 use deerpunk_studio::gameinfo::GameInfo;
 use deerpunk_studio::mcp::local_ip;
@@ -102,6 +103,7 @@ fn gameinfo_value(info: &GameInfo) -> Value {
 pub fn open_mcp(state: &Entity<StudioState>, window: &mut Window, cx: &mut App) {
     let body = cx.new(|_| McpModal {
         state: state.clone(),
+        ticking: false,
     });
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.w(px(480.)).title("MCP server").child(body.clone())
@@ -110,15 +112,41 @@ pub fn open_mcp(state: &Entity<StudioState>, window: &mut Window, cx: &mut App) 
 
 /// MCP modal body: a live view over the [`McpManager`]. The egui modal
 /// re-read the manager every frame and kicked one throttled `/status`
-/// request per frame; here the background pump notifies `StudioState`
-/// every 50ms, which re-renders this view at the same cadence.
+/// request per frame; here the modal paces its own 500 ms wake while open
+/// (the chain dies when the modal closes) and `/status` goes through a
+/// background task via [`StudioState::refresh_mcp_status`].
 struct McpModal {
     state: Entity<StudioState>,
+    /// A self-wake is already pending (one at a time).
+    ticking: bool,
+}
+
+impl McpModal {
+    /// Re-arm the modal's own wake-up so uptime/tools stay live while the
+    /// dialog is open.
+    fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.ticking = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for McpModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.state.update(cx, |state, _| state.mcp.request_status());
+        self.schedule_tick(cx);
+        self.state
+            .update(cx, |state, cx| state.refresh_mcp_status(cx));
         let running = self.state.update(cx, |state, _| state.mcp.is_running());
 
         let state_entity = self.state.clone();

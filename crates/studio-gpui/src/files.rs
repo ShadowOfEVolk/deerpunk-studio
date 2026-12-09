@@ -80,7 +80,8 @@ impl FilesPanel {
         self.last_entries = entries;
         self.paths = Arc::new(paths);
         // Paths that vanished with the new scan drop their stale toggle.
-        self.user_expanded.retain(|id, _| self.paths.contains_key(id));
+        self.user_expanded
+            .retain(|id, _| self.paths.contains_key(id));
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
         cx.notify();
     }
@@ -142,7 +143,11 @@ impl DirNode {
             let id = id_of(&rel, paths);
             let children = node.to_items(&rel, depth + 1, user_expanded, paths);
             let expanded = user_expanded.get(&id).copied().unwrap_or(depth == 0);
-            items.push(TreeItem::new(id, name.clone()).expanded(expanded).children(children));
+            items.push(
+                TreeItem::new(id, name.clone())
+                    .expanded(expanded)
+                    .children(children),
+            );
         }
         for name in &self.files {
             let rel = prefix.join(name);
@@ -338,12 +343,9 @@ mod tests {
             entry("textures/blocks/stone.png"),
             entry("textures/ui.png"),
         ];
-        let expanded = [(
-            SharedString::from("textures/blocks"),
-            true,
-        )]
-        .into_iter()
-        .collect();
+        let expanded = [(SharedString::from("textures/blocks"), true)]
+            .into_iter()
+            .collect();
         let (items, _) = build_tree(Some(&entries), &expanded);
         let [textures, _] = items.as_slice() else {
             panic!("expected [textures, a.txt]");
@@ -360,6 +362,9 @@ mod tests {
         let [textures, _] = items.as_slice() else {
             panic!("expected [textures, a.txt]");
         };
-        assert!(!textures.is_expanded(), "user-collapsed top folder stays shut");
+        assert!(
+            !textures.is_expanded(),
+            "user-collapsed top folder stays shut"
+        );
     }
 }

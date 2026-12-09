@@ -3,14 +3,17 @@
 //! `launch_settings_sidebar` / `launch_settings_center` +
 //! `profile_card`/`scenario_card`). Profiles load through the lib
 //! `profiles.rs` API (`Profiles::load`, `.deerpunk/profiles.toml`);
-//! scenarios come from `.deerpunk/scenarios.toml` via
-//! `StudioState::load_scenarios`. Unlike the egui read-only v1, the fields
-//! here are editable in memory — the active profile/scenario feed
-//! `StudioState::run_instance`; there is no save API in the lib, so edits
-//! stay session-local and the .toml files remain the storage format.
+//! scenarios come from `.deerpunk/scenarios.toml` via the lib `scenarios`
+//! module. Unlike the egui read-only v1, the fields here are editable — the
+//! active profile/scenario feed `StudioState::run_instance`, and every
+//! edit/add/delete is written back to the .toml files through
+//! `Profiles::save` / `save_scenarios` (failures surface in
+//! `StudioState::error`, never reverting the in-memory edit).
 
 use std::collections::{BTreeMap, HashMap};
 
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::base::Disableable;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::separator::Separator;
@@ -18,8 +21,8 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Sizable, Size, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::state::Scenario;
 use deerpunk_studio::profiles::{Profiles, RunProfile};
+use deerpunk_studio::scenarios::Scenario;
 
 use crate::fa;
 use crate::state::StudioState;
@@ -139,8 +142,10 @@ impl LaunchSettingsPanel {
     }
 
     /// Parse one field's raw text and write it into `StudioState` — the
-    /// inverse of the seeds in the card builders. Refreshes `sync_key` so
-    /// the observe-driven re-seed treats this write as ours.
+    /// inverse of the seeds in the card builders. Persists the matching
+    /// .toml (a failure only surfaces in `state.error`, the in-memory edit
+    /// stands) and refreshes `sync_key` so the observe-driven re-seed
+    /// treats this write as ours.
     fn apply_edit(&mut self, target: &EditTarget, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         self.state.update(cx, |state, _| match target {
@@ -154,6 +159,7 @@ impl LaunchSettingsPanel {
                         ProfileField::GameFeatures => profile.game_features = split_list(text),
                         ProfileField::Env => profile.env = parse_env(text),
                     }
+                    state.persist_profiles();
                 }
             }
             EditTarget::Scenario { id, field } => {
@@ -162,6 +168,7 @@ impl LaunchSettingsPanel {
                         ScenarioField::Label => scenario.label = text.to_string(),
                         ScenarioField::Args => scenario.args = split_args(text),
                     }
+                    state.persist_scenarios();
                 }
             }
         });
@@ -260,12 +267,14 @@ impl LaunchSettingsPanel {
             .into_any_element()
     }
 
-    /// One scenario card: id + active mark, then the editable label/args
-    /// (egui `scenario_card`; args are extra engine CLI args).
+    /// One scenario card: id + active mark + delete affordance, then the
+    /// editable label/args (egui `scenario_card`; args are extra engine CLI
+    /// args). `deletable` is false while only one scenario remains.
     fn scenario_card(
         &mut self,
         scenario: &Scenario,
         active: bool,
+        deletable: bool,
         mono_font: &SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -273,6 +282,21 @@ impl LaunchSettingsPanel {
         let target = |field: ScenarioField| EditTarget::Scenario {
             id: scenario.id.clone(),
             field,
+        };
+        let delete = {
+            let state = self.state.clone();
+            let id = scenario.id.clone();
+            Button::new(format!("launch-scenario-delete-{}", scenario.id))
+                .ghost()
+                .label("×")
+                .disabled(!deletable)
+                .tooltip("Delete scenario")
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.delete_scenario(&id);
+                        cx.notify();
+                    });
+                })
         };
         let label = self.field(
             skey(&scenario.id, "label"),
@@ -307,7 +331,9 @@ impl LaunchSettingsPanel {
                             .text_color(theme::TEXT_DIM)
                             .child(scenario.id.clone()),
                     )
-                    .children(active.then(|| active_mark())),
+                    .children(active.then(|| active_mark()))
+                    .child(div().flex_1())
+                    .child(delete),
             )
             .child(field_row("Label", &label, mono_font))
             .child(field_row("Args", &args, mono_font))
@@ -400,7 +426,7 @@ impl Render for LaunchSettingsPanel {
             let selected = *id == active_profile;
             let pick = {
                 let id = id.clone();
-                move |state: &mut StudioState| state.active_profile = id.clone()
+                move |state: &mut StudioState| state.select_profile(id.clone())
             };
             content = content
                 .child(pick_row(
@@ -414,13 +440,33 @@ impl Render for LaunchSettingsPanel {
                 .child(self.profile_card(id, profile, selected, &mono_font, window, cx));
         }
 
-        // ── scenarios: click-to-activate rows + editable cards ───────────
-        content = content.child(section_label("SCENARIOS"));
+        // ── scenarios: click-to-activate rows + editable cards; the ＋
+        // affordance appends a new scenario (persisted immediately) ──────
+        let add_scenario = {
+            let state = self.state.clone();
+            Button::new("launch-scenario-add")
+                .ghost()
+                .label("＋")
+                .tooltip("Add scenario")
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.add_scenario();
+                        cx.notify();
+                    });
+                })
+        };
+        content = content.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(section_label("SCENARIOS"))
+                .child(add_scenario),
+        );
         for scenario in &scenarios {
             let selected = scenario.id == active_scenario;
             let pick = {
                 let id = scenario.id.clone();
-                move |state: &mut StudioState| state.active_scenario = id.clone()
+                move |state: &mut StudioState| state.select_scenario(id.clone())
             };
             content = content
                 .child(pick_row(
@@ -431,12 +477,19 @@ impl Render for LaunchSettingsPanel {
                     pick,
                     cx,
                 ))
-                .child(self.scenario_card(scenario, selected, &mono_font, window, cx));
+                .child(self.scenario_card(
+                    scenario,
+                    selected,
+                    scenarios.len() > 1,
+                    &mono_font,
+                    window,
+                    cx,
+                ));
         }
 
-        // ── footer: storage note (the lib API is load-only) ──────────────
+        // ── footer: storage note ─────────────────────────────────────────
         content = content.child(Separator::horizontal()).child(dim_line(
-            "loaded from .deerpunk/*.toml — field edits are session-local",
+            "loaded from .deerpunk/*.toml — edits are saved back to the files",
         ));
 
         div().size_full().overflow_hidden().child(
@@ -623,8 +676,8 @@ fn env_text(env: &BTreeMap<String, String>) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::state::Scenario;
     use deerpunk_studio::profiles::Profiles;
+    use deerpunk_studio::scenarios::Scenario;
 
     use super::{
         EditTarget, ProfileField, ScenarioField, content_key, env_text, field_placeholder,

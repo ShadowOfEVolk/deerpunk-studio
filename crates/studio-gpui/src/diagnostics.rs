@@ -108,8 +108,8 @@ impl DiagnosticsPanel {
             building_seen: false,
         };
         // A new build wipes the previous run's diagnostics: the first
-        // transition into `RunState::Building` (the state pump notifies on
-        // every tick, so observers see each run-state change) clears the
+        // transition into `RunState::Building` (runner events notify the
+        // state directly, so observers see each run-state change) clears the
         // buffer before the new build's output reaches the drain loop.
         cx.observe(&state, |panel, state, cx| {
             let run = state.read(cx).run_state.clone();
