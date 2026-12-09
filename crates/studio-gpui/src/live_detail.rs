@@ -1024,7 +1024,9 @@ impl LiveDetail {
     }
 
     fn render_body(&mut self, view: Entity<Self>) -> Div {
-        let width = (self.body_width - 2. * BODY_PAD).max(0.);
+        // `body_width` is already the content width: the measurer canvas
+        // spans the body's padding box and takes the padding off itself.
+        let width = self.body_width.max(0.);
         let stale = self
             .layout
             .as_ref()

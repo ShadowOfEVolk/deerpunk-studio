@@ -789,3 +789,85 @@ fn files_tree_folder_click_toggles_and_persists(cx: &mut gpui::TestAppContext) {
         "folder row position unchanged after the round-trip"
     );
 }
+
+// ===== Live detail: column widths follow the body's content width =====
+//
+// The mock sizes the masonry columns off the body's content box (inside
+// its 12px padding). At a 1280px host that is 1256px, so the third column
+// is min(24%, 320px) and the first min(52%, 480px); at 900px there are two
+// columns, min(52%, 480px) and min(48%, 320px). Debug bounds exclude the
+// card's 1px side borders, so they are added back here.
+
+#[gpui::test]
+fn live_detail_column_widths_follow_body_content_width(cx: &mut gpui::TestAppContext) {
+    use gpui::{IntoElement, px, size};
+    use gpui_kit::{ParentElement as _, Styled as _, div};
+    use gpui_kit::AppContext as _;
+
+    struct Host(gpui::Entity<live_detail::LiveDetail>);
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    let payload = serde_json::json!({
+        "index": 495,
+        "name": "worldspawn",
+        "prefabId": 7,
+        "components": [
+            { "slug": "TransformComponent", "data": {
+                "position": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0] } },
+            { "slug": "NetworkEntity", "data": {
+                "cold_count": 1, "hot_count": 0, "net_id": 1, "prefab": "worldspawn" } },
+            { "slug": "PrefabId", "data": { "id": 1310351030 } },
+            { "slug": "Worldspawn", "data": {} },
+            { "slug": "WorldTransformComponent", "data": {} },
+            { "slug": "NetworkInterp", "data": {} }
+        ]
+    });
+    cx.update(|cx| {
+        fa::register(cx);
+        gpui_kit::init(cx);
+        theme::apply(cx);
+    });
+    let detail = cx.update(|cx| {
+        let map = HashMap::new();
+        cx.new(|_| live_detail::LiveDetail::new(&payload, &map))
+    });
+    let (_host, window) = cx.add_window_view(|_, _| Host(detail.clone()));
+
+    fn card_width(window: &mut gpui::VisualTestContext, sel: &'static str) -> f32 {
+        f32::from(
+            window
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("{sel} must paint"))
+                .size.width,
+        ) + 2.
+    }
+    let relayout = |window: &mut gpui::VisualTestContext, w: f32| {
+        window.simulate_resize(size(px(w), px(720.)));
+        for _ in 0..4 {
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            window.run_until_parked();
+        }
+    };
+
+    relayout(window, 1280.);
+    let content = 1280. - 24.;
+    let got = card_width(window, "ld-card-TransformComponent");
+    assert!((got - 480.).abs() < 0.5, "first column clamps at 480px: {got}");
+    for sel in ["ld-card-NetworkEntity", "ld-card-PrefabId"] {
+        let got = card_width(window, sel);
+        assert!((got - 0.24 * content).abs() < 0.5, "{sel} is 24% of the body: {got}");
+    }
+
+    relayout(window, 900.);
+    let content = 900. - 24.;
+    let got = card_width(window, "ld-card-TransformComponent");
+    assert!((got - 0.52 * content).abs() < 0.5, "first column is 52% of the body: {got}");
+    let got = card_width(window, "ld-card-NetworkEntity");
+    assert!((got - 320.).abs() < 0.5, "second column clamps at 320px: {got}");
+}
