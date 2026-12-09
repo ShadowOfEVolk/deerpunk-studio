@@ -1,6 +1,7 @@
 //! deerpunk studio — gpui-kit frontend entry point.
 
 mod app;
+mod component_icon;
 mod console;
 mod cvars;
 mod diagnostics;

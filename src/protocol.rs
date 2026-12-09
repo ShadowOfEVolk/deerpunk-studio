@@ -48,18 +48,30 @@ pub struct InitializeResult {
     pub collections: Vec<CollectionDescriptor>,
 }
 
+/// Optional component icon, registered by the server host per component
+/// (the `components.schema` fields of the darkdemo-lib protocol): `icon` is
+/// a Font Awesome solid name (`"cube"`, `"fa-skull"`), `icon_color` a CSS
+/// hex tint.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ComponentSnapshot {
     Tag {
         slug: String,
         kind: String,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "icon_color")]
+        icon_color: Option<String>,
     },
     Data {
         slug: String,
         #[serde(default)]
         schema: Option<Value>,
         data: Value,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "icon_color")]
+        icon_color: Option<String>,
     },
     /// Unregistered component: the server sends `{"slug": …,
     /// "_unregistered": true}` (no properties). Rendered as a muted card.
@@ -67,7 +79,21 @@ pub enum ComponentSnapshot {
     Unregistered {
         #[serde(default)]
         slug: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "icon_color")]
+        icon_color: Option<String>,
     },
+}
+
+/// `(icon name, icon color)` the server registered for the component.
+pub fn component_icon(comp: &ComponentSnapshot) -> (Option<&str>, Option<&str>) {
+    let (icon, color) = match comp {
+        ComponentSnapshot::Tag { icon, icon_color, .. }
+        | ComponentSnapshot::Data { icon, icon_color, .. }
+        | ComponentSnapshot::Unregistered { icon, icon_color, .. } => (icon, icon_color),
+    };
+    (icon.as_deref(), color.as_deref())
 }
 
 impl ComponentSnapshot {
@@ -76,7 +102,7 @@ impl ComponentSnapshot {
         match self {
             ComponentSnapshot::Tag { slug, .. } => slug,
             ComponentSnapshot::Data { slug, .. } => slug,
-            ComponentSnapshot::Unregistered { slug } => slug.as_deref().unwrap_or("(unregistered)"),
+            ComponentSnapshot::Unregistered { slug, .. } => slug.as_deref().unwrap_or("(unregistered)"),
         }
     }
 }
@@ -374,6 +400,26 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(data, ComponentSnapshot::Data { .. }));
+    }
+
+    /// The darkdemo-lib shape: the component schema message's `icon` (FA
+    /// name) and `icon_color` ride on the snapshot.
+    #[test]
+    fn component_icon_reads_darkdemo_fields() {
+        let comp: ComponentSnapshot = serde_json::from_value(json!({
+            "slug": "Health", "schema": null, "data": {"hp": 10},
+            "icon": "fa-heart", "icon_color": "#886644"
+        }))
+        .unwrap();
+        assert_eq!(component_icon(&comp), (Some("fa-heart"), Some("#886644")));
+
+        let tag: ComponentSnapshot =
+            serde_json::from_value(json!({"slug": "fx", "kind": "tag", "icon": "cube"})).unwrap();
+        assert_eq!(component_icon(&tag), (Some("cube"), None));
+
+        let bare: ComponentSnapshot =
+            serde_json::from_value(json!({"slug": "fx", "kind": "tag"})).unwrap();
+        assert_eq!(component_icon(&bare), (None, None));
     }
 
     #[test]

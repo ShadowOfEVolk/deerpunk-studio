@@ -33,6 +33,8 @@
 
 #[path = "../src/app.rs"]
 mod app;
+#[path = "../src/component_icon.rs"]
+mod component_icon;
 #[path = "../src/console.rs"]
 mod console;
 #[path = "../src/cvars.rs"]
@@ -329,6 +331,332 @@ fn run_live_rows_click() {
         Some(("serverentities".into(), "2".into())),
         "the click must record the get-mode selection"
     );
+}
+
+// ===== Live detail: entity header, filter, masonry cards, value boxes =====
+//
+// The redesigned detail view renders the acceptance payload (worldspawn,
+// #495, six components) in a headless window: the entity header and filter
+// paint, every component card paints in the masonry columns (two columns at
+// the default 1024px test window), and the transform's vector box renders
+// its X-led input. Clicking a card header collapses it — which also proves
+// hit-testing reaches pieces that overflow their band row inside the
+// virtual list.
+
+#[gpui::test]
+fn live_detail_headless_renders_spec(cx: &mut gpui::TestAppContext) {
+    // TestPlatform itself is portable; the FA/theme init mirrors the
+    // headless panels.
+    use gpui::{IntoElement, Modifiers};
+    use gpui_kit::{ParentElement as _, Styled as _, div};
+    use gpui_kit::AppContext as _;
+
+    struct Host(gpui::Entity<live_detail::LiveDetail>);
+
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    let payload = serde_json::json!({
+        "index": 495,
+        "name": "worldspawn",
+        "prefabId": 7,
+        "components": [
+            { "slug": "TransformComponent", "data": {
+                "position": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0] } },
+            { "slug": "NetworkEntity", "data": {
+                "cold_count": 1, "hot_count": 0, "net_id": 1, "prefab": "worldspawn" } },
+            { "slug": "PrefabId", "data": { "id": 1310351030 } },
+            { "slug": "Worldspawn", "data": {} },
+            { "slug": "WorldTransformComponent", "data": {} },
+            { "slug": "NetworkInterp", "data": {} }
+        ]
+    });
+
+    cx.update(|cx| {
+        fa::register(cx);
+        gpui_kit::init(cx);
+        theme::apply(cx);
+    });
+    let detail = cx.update(|cx| {
+        let map = HashMap::from([(7u32, "worldspawn".to_string())]);
+        cx.new(|_| live_detail::LiveDetail::new(&payload, &map))
+    });
+    let (_host, window) = cx.add_window_view(|_, _| Host(detail.clone()));
+
+    let draw = |window: &mut gpui::VisualTestContext| {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    // Frame 1 lays the bands out at the initial (unknown) body width; the
+    // width canvas notifies, frame 2 relayouts with the measured width.
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+
+    window
+        .debug_bounds("ld-header")
+        .expect("entity header paints");
+    window
+        .debug_bounds("ld-filter")
+        .expect("filter input paints");
+    const CARD_SELECTORS: [&str; 6] = [
+        "ld-card-TransformComponent",
+        "ld-card-NetworkEntity",
+        "ld-card-PrefabId",
+        "ld-card-Worldspawn",
+        "ld-card-WorldTransformComponent",
+        "ld-card-NetworkInterp",
+    ];
+    for sel in CARD_SELECTORS {
+        if window.debug_bounds(sel).is_none() {
+            panic!("component card {sel} must paint");
+        }
+    }
+    let x_box = window
+        .debug_bounds("ld-box-TransformComponent.position.0")
+        .expect("transform position vector box (X) paints");
+
+    // Click a card header: the property boxes of that card disappear while
+    // the header itself stays — and the piece's click target works even
+    // though it overflows its band row.
+    let head = window
+        .debug_bounds("ld-card-NetworkEntity")
+        .expect("network card header");
+    window
+        .simulate_click(head.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    draw(window);
+
+    assert!(
+        f32::from(x_box.size.width) > 0.,
+        "the vector box must have a non-degenerate size"
+    );
+    assert!(
+        window
+            .debug_bounds("ld-box-NetworkEntity.net_id.0")
+            .is_none(),
+        "collapsing the card must hide its value boxes"
+    );
+    assert!(
+        window.debug_bounds("ld-card-NetworkEntity").is_some(),
+        "the card header stays after collapsing"
+    );
+    assert!(
+        window
+            .debug_bounds("ld-box-TransformComponent.position.0")
+            .is_some(),
+        "other cards keep their boxes"
+    );
+}
+
+// ===== Live detail: keyboard access + body scrollbar =====
+//
+// (a) Collapsible card headers are tab stops with stable focus handles:
+//     focusing one and dispatching Enter/Space toggles the card exactly
+//     like a click, and field-less cards have no handle at all, so focus
+//     traversal cannot reach them.
+// (b) The body's overlay scrollbar exists whenever the masonry is taller
+//     than the viewport and draws nothing when the content fits. The track
+//     and thumb are painted quads inside gpui-base's Scrollbar element with
+//     no debug selectors of their own, so what is observable headlessly is
+//     the marker region around the element plus the scroll handle's real
+//     overflow (`max_offset`), which is what drives the thumb geometry.
+
+fn spec_payload() -> serde_json::Value {
+    serde_json::json!({
+        "index": 495,
+        "name": "worldspawn",
+        "prefabId": 7,
+        "components": [
+            { "slug": "TransformComponent", "data": {
+                "position": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0] } },
+            { "slug": "NetworkEntity", "data": {
+                "cold_count": 1, "hot_count": 0, "net_id": 1, "prefab": "worldspawn" } },
+            { "slug": "PrefabId", "data": { "id": 1310351030 } },
+            { "slug": "Worldspawn", "data": {} },
+            { "slug": "WorldTransformComponent", "data": {} },
+            { "slug": "NetworkInterp", "data": {} }
+        ]
+    })
+}
+
+#[gpui::test]
+fn live_detail_keyboard_toggles_and_skips_disabled(cx: &mut gpui::TestAppContext) {
+    use gpui::IntoElement;
+    use gpui_kit::{ParentElement as _, Styled as _, div};
+    use gpui_kit::AppContext as _;
+
+    struct Host(gpui::Entity<live_detail::LiveDetail>);
+
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    cx.update(|cx| {
+        fa::register(cx);
+        gpui_kit::init(cx);
+        theme::apply(cx);
+    });
+    let detail = cx.update(|cx| {
+        let map = HashMap::from([(7u32, "worldspawn".to_string())]);
+        cx.new(|_| live_detail::LiveDetail::new(&spec_payload(), &map))
+    });
+    let (_host, window) = cx.add_window_view(|_, _| Host(detail.clone()));
+
+    let draw = |window: &mut gpui::VisualTestContext| {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+
+    // Field-less cards (indices 3-5: `{}` data) have no handle at all. A
+    // header can only be focused through its handle, and gpui registers
+    // tab stops exclusively from tracked handles — so "skipped by
+    // traversal" holds by construction and is checked exhaustively here.
+    // The window borrow owns the context from here on: read view state
+    // through `window.update`.
+    let disabled_skipped = window.update(|_, cx| {
+        (3..6).all(|ix| detail.read(cx).card_focus(ix).is_none())
+    });
+    assert!(disabled_skipped, "field-less cards must not be tab stops");
+
+    let net_handle = window
+        .update(|_, cx| detail.read(cx).card_focus(1))
+        .expect("NetworkEntity header must be focusable");
+    let transform_handle = window
+        .update(|_, cx| detail.read(cx).card_focus(0))
+        .expect("Transform header must be focusable");
+
+    // Traversal: start at the transform card and walk focus_next across
+    // the view's tab chain (headers, the filter input and visible value
+    // inputs are all legitimate stops). Focus must stay live through the
+    // walk; field-less cards can never appear because they hold no handle.
+    window.update(|window, cx| window.focus(&transform_handle, cx));
+    draw(window);
+    let traversal_ok = window.update(|window, cx| {
+        for _ in 0..6 {
+            window.focus_next(cx);
+            if window.focused(cx).is_none() {
+                return false;
+            }
+        }
+        true
+    });
+    assert!(traversal_ok, "focus traversal must keep a live tab stop");
+
+    // Enter toggles: NetworkEntity collapses, others keep their boxes.
+    window.update(|window, cx| window.focus(&net_handle, cx));
+    draw(window);
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    draw(window);
+    draw(window);
+    assert!(
+        window.debug_bounds("ld-box-NetworkEntity.net_id.0").is_none(),
+        "Enter must collapse the focused card"
+    );
+    assert!(
+        window
+            .debug_bounds("ld-box-TransformComponent.position.0")
+            .is_some(),
+        "other cards keep their boxes"
+    );
+
+    // Space reopens the same card.
+    window.simulate_keystrokes("space");
+    window.run_until_parked();
+    draw(window);
+    draw(window);
+    assert!(
+        window.debug_bounds("ld-box-NetworkEntity.net_id.0").is_some(),
+        "Space must reopen the card"
+    );
+}
+
+#[gpui::test]
+fn live_detail_scrollbar_follows_content(cx: &mut gpui::TestAppContext) {
+    use gpui::{IntoElement, div};
+    use gpui_kit::{ParentElement as _, Styled as _};
+
+    struct Host(gpui::Entity<live_detail::LiveDetail>);
+
+    impl gpui::Render for Host {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    cx.update(|cx| {
+        fa::register(cx);
+        gpui_kit::init(cx);
+        theme::apply(cx);
+    });
+
+    // Overflowing: six components with 60 props each is far taller than the
+    // 768px test viewport.
+    let tall = detail_from(big_entity(6, 60), cx);
+    let (_host, window) = cx.add_window_view(|_, _| Host(tall.clone()));
+    let draw = |window: &mut gpui::VisualTestContext| {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+
+    // The scroll handle's real overflow drives the kit scrollbar's thumb
+    // geometry; with the content this tall it is clearly positive, so the
+    // scrollbar paints (mode Always).
+    let overflow = window.update(|_, cx| tall.read(cx).scroll_overflow());
+    assert!(overflow > 1000., "tall entity must overflow: {overflow}");
+    assert!(
+        window.debug_bounds("ld-scrollbar").is_some(),
+        "the scrollbar overlay region must paint when the content overflows"
+    );
+
+    // Fitting: the demo entity in a 768px window fits (two columns, ~600px
+    // of cards). gpui-base's scrollbar geometry skips painting entirely
+    // when `scroll_area_size <= scroll_viewport_size` (scrollbar.rs "Hide
+    // scrollbar, if the scroll area is smaller than the container"), which
+    // the zero overflow here triggers.
+    let fits = detail_from(spec_payload(), cx);
+    let (_host2, window2) = cx.add_window_view(|_, _| Host(fits.clone()));
+    draw(window2);
+    window2.run_until_parked();
+    draw(window2);
+    window2.run_until_parked();
+    draw(window2);
+    let fits_overflow = window2.update(|_, cx| fits.read(cx).scroll_overflow());
+    assert!(
+        fits_overflow <= 0.,
+        "demo entity must fit the viewport: {fits_overflow}"
+    );
+}
+
+fn detail_from(
+    payload: serde_json::Value,
+    cx: &mut gpui::TestAppContext,
+) -> gpui::Entity<live_detail::LiveDetail> {
+    use gpui_kit::AppContext as _;
+    cx.update(|cx| {
+        let map = HashMap::from([(7u32, "worldspawn".to_string())]);
+        cx.new(|_| live_detail::LiveDetail::new(&payload, &map))
+    })
 }
 
 // ===== Files tree: folder click-toggle + persistence across rebuilds =====

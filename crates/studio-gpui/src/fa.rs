@@ -253,7 +253,9 @@ mod tests {
             ("COPY", COPY),
             ("SQUARE_TERMINAL", SQUARE_TERMINAL),
         ];
-        for (name, code) in table {
+        // Wire names the server may register for a component icon.
+        let component: &[(&str, char)] = crate::component_icon::FA_NAMES;
+        for (name, code) in table.iter().chain(component.iter()) {
             assert!(
                 covered.contains(&(*code as u32)),
                 "{name} (U+{:04X}) is missing from fa-solid-900.ttf — it would render as tofu",
